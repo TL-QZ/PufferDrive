@@ -233,6 +233,8 @@ class DriveEnvConfig:
     dynamics_model: DynamicsModel = MISSING
     reset_accel_on_stop: bool = MISSING
     dt: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT)
+    capture_final_observations: bool = False
+    speed_conditioning: bool = True
     base_max_speed_mps: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT)
     spawn_initial_speed: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT)
     collision_behavior: InfractionBehavior = MISSING
@@ -500,9 +502,49 @@ def normalize_puffer_drive_config(config, context="load"):
     return container
 
 
-def _validate_field_constraints(config, schema, context):
+def normalize_sac_puffer_drive_config(config, context="load"):
+    """Normalize shared Drive sections while leaving the SAC train recipe intact."""
+    if not isinstance(config, Mapping):
+        _raise_config_error(context, "root", "must be a mapping")
+    try:
+        if OmegaConf.is_config(config):
+            container = OmegaConf.to_container(
+                config,
+                resolve=True,
+                enum_to_str=True,
+                throw_on_missing=True,
+            )
+        else:
+            container = copy.deepcopy(dict(config))
+        for section_name, schema in (
+            ("vec", VectorConfig),
+            ("env", DriveEnvConfig),
+            ("policy", DrivePolicyConfig),
+            ("eval", EvaluationConfig),
+        ):
+            section = container.get(section_name)
+            if not isinstance(section, Mapping):
+                _raise_config_error(context, section_name, "must be a mapping")
+            validated_section = OmegaConf.merge(OmegaConf.structured(schema), dict(section))
+            missing_keys = sorted(OmegaConf.missing_keys(validated_section))
+            if missing_keys:
+                _raise_config_error(context, f"{section_name}.{missing_keys[0]}", "is required")
+            container[section_name] = OmegaConf.to_container(
+                validated_section,
+                resolve=True,
+                enum_to_str=True,
+                throw_on_missing=True,
+            )
+    except (OmegaConfBaseException, TypeError, ValueError) as exc:
+        error_path = getattr(exc, "full_key", None) or "root"
+        error_message = str(exc).splitlines()[0]
+        _raise_config_error(context, error_path, error_message)
+    return container
+
+
+def _validate_field_constraints(config, schema, context, path_prefix=""):
     """Apply dataclass field constraints recursively across a normalized config."""
-    pending_schemas = [(config, schema, "")]
+    pending_schemas = [(config, schema, path_prefix)]
     for current_config, current_schema, schema_path in pending_schemas:
         if not current_config:
             continue
@@ -536,9 +578,9 @@ def _validate_string_selection(value, context, path, *, allow_none=True):
         _raise_config_error(context, path, "must be a non-empty string or list of non-empty strings")
 
 
-def _validate_cross_field_constraints(config, context):
-    """Validate relationships and context-dependent rules spanning config fields."""
-    if config["load_id"] is not None and not (config["wandb"] or config["neptune"]):
+def _validate_shared_cross_field_constraints(config, context):
+    """Validate environment, policy, evaluation, and vector relationships."""
+    if config.get("load_id") is not None and not (config.get("wandb") or config.get("neptune")):
         _raise_config_error(context, "load_id", "requires wandb or neptune")
 
     env = config["env"]
@@ -575,7 +617,13 @@ def _validate_cross_field_constraints(config, context):
         _raise_config_error(context, "env.eval_training_render", "is only supported in gigaflow mode")
     single_agent_replay = env["simulation_mode"] == "replay" and env["control_mode"] == "control_sdc_only"
     if env.get("eval_mode") and not single_agent_replay and env["num_agents"] < env["max_agents_per_env"]:
-        _raise_config_error(context, "env.num_agents", "must be at least env.max_agents_per_env during evaluation")
+        minimum_agent_count = env["max_agents_per_env"]
+        _raise_config_error(
+            context,
+            "env.num_agents",
+            "must be at least env.max_agents_per_env "
+            f"({minimum_agent_count}) during evaluation; set eval.num_agents >= {minimum_agent_count}",
+        )
 
     from pufferlib.ocean.drive import binding
 
@@ -590,7 +638,46 @@ def _validate_cross_field_constraints(config, context):
             "policy.action_type",
             "cannot be continuous when env.action_type is discrete",
         )
+
+    train = config.get("train") or {}
+    evaluation_scheduled = (
+        train.get("evaluation_interval_epochs") is not None
+        or train.get("evaluation_interval_agent_steps") is not None
+    )
+    eval_config = config.get("eval")
+    evaluation_required = context.startswith("evaluation") or evaluation_scheduled
+    if not eval_config:
+        if evaluation_required:
+            _raise_config_error(context, "eval", "a complete eval section is required")
+    else:
+        _validate_string_selection(eval_config["benchmarks"], context, "eval.benchmarks")
+        _validate_string_selection(eval_config["render_filter"], context, "eval.render_filter")
+        if eval_config["failure_replay_csv"] is not None and eval_config["render_filter"] is None:
+            _raise_config_error(context, "eval.failure_replay_csv", "requires eval.render_filter")
+        if eval_config["failure_replay_csv"] is not None and (
+            eval_config["render_scenarios"] or env["eval_training_render"]
+        ):
+            _raise_config_error(
+                context,
+                "eval.failure_replay_csv",
+                "cannot be combined with scenario rendering",
+            )
+
+    vector_config = config["vec"]
+    if vector_config["num_workers"] != "auto":
+        _validate_value_constraint(vector_config["num_workers"], POSITIVE_INT_CONSTRAINT, context, "vec.num_workers")
+    if vector_config["batch_size"] not in ("auto", None):
+        _validate_value_constraint(vector_config["batch_size"], POSITIVE_INT_CONSTRAINT, context, "vec.batch_size")
+    if vector_config["seed"] is not None and vector_config["seed"] > MAX_C_SEED:
+        _raise_config_error(context, "vec.seed", f"must not exceed the C RNG maximum {MAX_C_SEED}")
+
+
+def _validate_cross_field_constraints(config, context):
+    """Validate shared input relationships plus PPO training relationships."""
+    _validate_shared_cross_field_constraints(config, context)
+
     if config["rnn_name"] is not None:
+        policy = config["policy"]
         if policy["backbone_num_layers"] == 0:
             _raise_config_error(
                 context,
@@ -676,38 +763,28 @@ def _validate_cross_field_constraints(config, context):
                     )
     _validate_string_selection(train["render_map"], context, "train.render_map")
 
-    eval_config = config["eval"]
-    evaluation_required = context.startswith("evaluation") or config["train"]["evaluation_interval_epochs"] is not None
-    if not eval_config:
-        if evaluation_required:
-            _raise_config_error(context, "eval", "a complete eval section is required")
-    else:
-        _validate_string_selection(eval_config["benchmarks"], context, "eval.benchmarks")
-        _validate_string_selection(eval_config["render_filter"], context, "eval.render_filter")
-        if eval_config["failure_replay_csv"] is not None and eval_config["render_filter"] is None:
-            _raise_config_error(context, "eval.failure_replay_csv", "requires eval.render_filter")
-        if eval_config["failure_replay_csv"] is not None and (
-            eval_config["render_scenarios"] or env["eval_training_render"]
-        ):
-            _raise_config_error(
-                context,
-                "eval.failure_replay_csv",
-                "cannot be combined with scenario rendering",
-            )
-
-    vector_config = config["vec"]
-    if vector_config["num_workers"] != "auto":
-        _validate_value_constraint(vector_config["num_workers"], POSITIVE_INT_CONSTRAINT, context, "vec.num_workers")
-    if vector_config["batch_size"] not in ("auto", None):
-        _validate_value_constraint(vector_config["batch_size"], POSITIVE_INT_CONSTRAINT, context, "vec.batch_size")
-    if vector_config["seed"] is not None and vector_config["seed"] > MAX_C_SEED:
-        _raise_config_error(context, "vec.seed", f"must not exceed the C RNG maximum {MAX_C_SEED}")
-
-
 def validate_puffer_drive_config(config, context) -> None:
     """Validate field and cross-field semantics on a normalized PufferDrive config."""
     _validate_field_constraints(config, PufferDriveConfig, context)
     _validate_cross_field_constraints(config, context)
+
+
+def validate_sac_puffer_drive_config(config, context):
+    """Validate shared Drive inputs without requiring PPO-only training fields."""
+    for section_name, schema in (
+        ("vec", VectorConfig),
+        ("env", DriveEnvConfig),
+        ("policy", DrivePolicyConfig),
+        ("eval", EvaluationConfig),
+    ):
+        section = config.get(section_name)
+        if not isinstance(section, Mapping):
+            _raise_config_error(context, section_name, "must be a mapping")
+        _validate_field_constraints(section, schema, context, section_name)
+
+    _validate_shared_cross_field_constraints(config, context)
+    if config.get("rnn_name") is not None:
+        _raise_config_error(context, "rnn_name", "SAC does not support recurrence")
 
 
 def _validate_map_resources(env, context):

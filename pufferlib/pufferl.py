@@ -1687,10 +1687,28 @@ def eval(
     render_filter = eval_config["render_filter"]
     max_rendered_failures = eval_config["max_rendered_failures"]
     failure_replay_csv = eval_config["failure_replay_csv"]
-    eval_training_render = args["env"]["eval_training_render"]
+    max_sdc_replay_workers = eval_config["max_sdc_replay_workers"]
+    valid_action_selections = (
+        pufferlib.pytorch.ACTION_SELECT_SAMPLE,
+        pufferlib.pytorch.ACTION_SELECT_MODE,
+        pufferlib.pytorch.ACTION_SELECT_MEAN,
+    )
+    if eval_config["action_selection"] not in valid_action_selections:
+        raise pufferlib.APIUsageError(
+            f"eval.action_selection='{eval_config['action_selection']}' must be one of {valid_action_selections}"
+        )
+    if render_scenarios and failure_replay_csv is not None:
+        raise pufferlib.APIUsageError(
+            "eval.render_scenarios requires a standard benchmark pass and cannot be combined "
+            "with eval.failure_replay_csv"
+        )
+    if failure_replay_csv is not None and render_filter is None:
+        raise pufferlib.APIUsageError("eval.failure_replay_csv requires eval.render_filter")
+    is_sac_policy = args.get("policy_name") == "DriveSAC"
+    eval_training_render = bool(args["env"].get("eval_training_render", False)) and not is_sac_policy
     render_scenarios = render_scenarios or eval_training_render
 
-    report_to_wandb = bool(args["wandb"]) and not use_training_config
+    report_to_wandb = bool(args.get("wandb", False)) and not use_training_config
     environment_config, benchmarks = drive_benchmark.load_benchmark_config(benchmark_config_path, selected_benchmarks)
     if use_training_config:
         if policy is None:
@@ -1714,6 +1732,10 @@ def eval(
     failure_replay_output_dir = None
     if failure_replay_csv is not None:
         failure_replay_csv = os.path.abspath(failure_replay_csv)
+        if not os.path.isfile(failure_replay_csv):
+            raise pufferlib.APIUsageError(
+                f"eval.failure_replay_csv must reference an existing CSV file: {failure_replay_csv}"
+            )
         failure_replay_output_dir = os.path.dirname(failure_replay_csv)
     benchmark_results = {}
     evaluation_policy_cache = {"policy": policy}
@@ -1724,6 +1746,7 @@ def eval(
             environment_config,
             cli_overrides,
         )
+        run_args["env"]["capture_final_observations"] = False
         output_directory_name = benchmark["name"]
         if output_name is not None:
             output_directory_name = f"{output_directory_name}_{output_name}"
@@ -2264,15 +2287,27 @@ def _render_eval_failures(
     pairs = list(zip(map_indices, seeds))
     failure_args = copy.deepcopy(run_args)
     configured_worker_count = failure_args["vec"]["num_envs"]
+    if configured_worker_count <= 0:
+        raise pufferlib.APIUsageError("Failure rendering requires at least one worker")
     replay_wave_size = len(pairs)
     if capture_observations:
         observation_replay_wave_size = run_args["eval"]["observation_replay_wave_size"]
+        if (
+            isinstance(observation_replay_wave_size, bool)
+            or not isinstance(observation_replay_wave_size, int)
+            or observation_replay_wave_size <= 0
+        ):
+            raise pufferlib.APIUsageError(
+                "eval.observation_replay_wave_size must be a positive integer when rendering observations"
+            )
         replay_wave_size = min(
             len(pairs),
             configured_worker_count,
             observation_replay_wave_size,
         )
         replay_agent_capacity = failure_args["env"]["max_agents_per_env"]
+        if replay_agent_capacity <= 0:
+            raise pufferlib.APIUsageError("Failure rendering requires max_agents_per_env > 0")
         failure_args["env"]["num_agents"] = replay_agent_capacity
     replay_output_dir = os.path.join(failures_dir, "replays")
     os.makedirs(replay_output_dir, exist_ok=True)

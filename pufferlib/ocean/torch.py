@@ -34,11 +34,12 @@ class DriveBackbone(nn.Module):
             return encoder(objects).max(dim=1).values
 
         valid_mask = torch.arange(objects.shape[1], device=objects.device) < valid_counts.unsqueeze(1)
-        encoded_objects = objects.new_full(
+        encoded = encoder(objects[valid_mask])
+        encoded_objects = encoded.new_full(
             (objects.shape[0], objects.shape[1], out_size),
-            torch.finfo(objects.dtype).min,
+            torch.finfo(encoded.dtype).min,
         )
-        encoded_objects[valid_mask] = encoder(objects[valid_mask])
+        encoded_objects[valid_mask] = encoded
         pooled = encoded_objects.amax(dim=1)
         return torch.where(valid_counts.unsqueeze(1) == 0, encoded_objects.new_zeros(()), pooled)
 
@@ -308,6 +309,45 @@ class DriveBackbone(nn.Module):
         return counts
 
 
+def drive_action_values(env):
+    if env.dynamics_model_flag == binding.DYNAMICS_MODEL_JERK:
+        action_long_values, action_lat_values = binding.JERK_LONG, binding.JERK_LAT
+    elif env.dynamics_model_flag == binding.DYNAMICS_MODEL_CLASSIC:
+        action_long_values, action_lat_values = binding.ACCELERATION_VALUES, binding.STEERING_VALUES
+    else:
+        raise ValueError(f"Unsupported dynamics model: {env.dynamics_model}")
+    return action_long_values, action_lat_values
+
+
+def register_drive_action_table(policy, env):
+    action_long_values, action_lat_values = drive_action_values(env)
+    action_long = torch.tensor(action_long_values, dtype=torch.float32)
+    action_lat = torch.tensor(action_lat_values, dtype=torch.float32)
+
+    long_norm = torch.where(
+        action_long < 0.0,
+        action_long / -action_long[0],
+        action_long / action_long[-1],
+    )
+    lat_norm = action_lat / action_lat[-1]
+    policy.register_buffer("action_long_norm", long_norm, persistent=False)
+    policy.register_buffer("action_lat_norm", lat_norm, persistent=False)
+
+    # Joint continuous-action table: row k = the [-1,1] (long, lat) for discrete class k,
+    # where k = long_idx * num_lat + lat_idx (matches drive.h decode).
+    num_lat = lat_norm.numel()
+    num_classes = long_norm.numel() * num_lat
+    k = torch.arange(num_classes)
+    action_table = torch.stack([long_norm[k // num_lat], lat_norm[k % num_lat]], dim=-1)  # [num_classes, 2]
+    policy.register_buffer("action_table", action_table, persistent=False)
+    # The env decode is piecewise, so expectations must be taken in physical space, not normalized space.
+    action_table_physical = torch.stack([action_long[k // num_lat], action_lat[k % num_lat]], dim=-1)
+    policy.register_buffer("action_table_physical", action_table_physical, persistent=False)
+    policy.action_long_neg_scale = float(-action_long[0])
+    policy.action_long_pos_scale = float(action_long[-1])
+    policy.action_lat_scale = float(action_lat[-1])
+
+
 class Drive(nn.Module):
     def __init__(
         self,
@@ -336,38 +376,7 @@ class Drive(nn.Module):
     ):
         super().__init__()
 
-        if env.dynamics_model_flag == binding.DYNAMICS_MODEL_JERK:
-            action_long_values, action_lat_values = binding.JERK_LONG, binding.JERK_LAT
-        elif env.dynamics_model_flag == binding.DYNAMICS_MODEL_CLASSIC:
-            action_long_values, action_lat_values = binding.ACCELERATION_VALUES, binding.STEERING_VALUES
-        else:
-            raise ValueError(f"Unsupported dynamics model: {env.dynamics_model}")
-
-        action_long = torch.tensor(action_long_values, dtype=torch.float32)
-        action_lat = torch.tensor(action_lat_values, dtype=torch.float32)
-
-        long_norm = torch.where(
-            action_long < 0.0,
-            action_long / -action_long[0],
-            action_long / action_long[-1],
-        )
-        lat_norm = action_lat / action_lat[-1]
-        self.register_buffer("action_long_norm", long_norm, persistent=False)
-        self.register_buffer("action_lat_norm", lat_norm, persistent=False)
-
-        # Joint continuous-action table: row k = the [-1,1] (long, lat) for discrete class k,
-        # where k = long_idx * num_lat + lat_idx (matches drive.h decode).
-        num_lat = lat_norm.numel()
-        num_classes = long_norm.numel() * num_lat
-        k = torch.arange(num_classes)
-        action_table = torch.stack([long_norm[k // num_lat], lat_norm[k % num_lat]], dim=-1)  # [num_classes, 2]
-        self.register_buffer("action_table", action_table, persistent=False)
-        # The env decode is piecewise, so expectations must be taken in physical space, not normalized space.
-        action_table_physical = torch.stack([action_long[k // num_lat], action_lat[k % num_lat]], dim=-1)
-        self.register_buffer("action_table_physical", action_table_physical, persistent=False)
-        self.action_long_neg_scale = float(-action_long[0])
-        self.action_long_pos_scale = float(action_long[-1])
-        self.action_lat_scale = float(action_lat[-1])
+        register_drive_action_table(self, env)
 
         # Configuration flags from policy kwargs
         self.shared_network = shared_network

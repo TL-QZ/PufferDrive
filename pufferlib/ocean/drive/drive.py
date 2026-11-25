@@ -8,6 +8,10 @@ import pufferlib
 from pufferlib.ocean.drive import binding
 
 
+def reward_coefficient_count(reward_conditioning, speed_conditioning):
+    return binding.NUM_REWARD_COEFS - int(not speed_conditioning) if reward_conditioning else 0
+
+
 def compute_effective_road_obs_count(max_count, dropout):
     if max_count <= 0:
         return 0
@@ -49,6 +53,7 @@ class Drive(pufferlib.PufferEnv):
         preload_map_cache=False,
         use_neighbor_cache=True,
         capture_replay=False,
+        capture_final_observations=False,
         replay_worker_idx=0,
         dt=0.1,
         base_max_speed_mps=20.0,
@@ -125,8 +130,10 @@ class Drive(pufferlib.PufferEnv):
         phantom_braking_prob=0.0,
         phantom_braking_trigger_prob=0.0,
         phantom_braking_duration_seconds=1.0,
+        speed_conditioning=True,
     ):
         self.dt = dt
+        self.speed_conditioning = speed_conditioning
         self.base_max_speed_mps = float(base_max_speed_mps)
         self.spawn_initial_speed = float(spawn_initial_speed)
         self.goal_speed = float(goal_speed)
@@ -182,6 +189,7 @@ class Drive(pufferlib.PufferEnv):
         self._map_cache_preloaded = False
         self._preloaded_map_cache_kwargs = None
         self.capture_replay = bool(capture_replay)
+        self.capture_final_observations = bool(capture_final_observations)
         self.replay_worker_idx = replay_worker_idx
         self._replay_captures = []
         self.human_agent_idx = human_agent_idx
@@ -258,7 +266,7 @@ class Drive(pufferlib.PufferEnv):
         self.boundary_features = binding.BOUNDARY_FEATURES
         self.traffic_control_features = binding.TRAFFIC_CONTROL_FEATURES
         self.obs_valid_count_features = binding.OBS_VALID_COUNT_FEATURES
-        self.num_reward_coefs = binding.NUM_REWARD_COEFS if reward_conditioning else 0
+        self.num_reward_coefs = reward_coefficient_count(reward_conditioning, speed_conditioning)
 
         # One uniform target representation (ego-frame x, y, z) regardless of goal_regen_mode.
         self.goal_features = binding.GOAL_FEATURES
@@ -382,11 +390,22 @@ class Drive(pufferlib.PufferEnv):
         self.map_ids = map_ids
         self.num_envs = num_envs
         super().__init__(buf=buf)
+        if self.capture_final_observations:
+            self.final_observations = np.empty((num_agents, self.num_obs), dtype=np.float32)
+            self.final_observation_valid = np.zeros(num_agents, dtype=np.uint8)
+        else:
+            self.final_observations = None
+            self.final_observation_valid = None
         env_ids = []
         for i in range(num_envs):
             cur = agent_offsets[i]
             nxt = agent_offsets[i + 1]
             env_seed = self.eval_scenario_seeds[i] if self.eval_scenario_seeds is not None else self.random_seed
+            env_kwargs = self._env_init_kwargs(self.map_files[map_ids[i]], nxt - cur)
+            env_kwargs["capture_final_observations"] = self.capture_final_observations
+            if self.capture_final_observations:
+                env_kwargs["final_observations"] = self.final_observations[cur:nxt]
+                env_kwargs["final_observation_valid"] = self.final_observation_valid[cur:nxt]
             env_id = binding.env_init(
                 self.observations[cur:nxt],
                 self.actions[cur:nxt],
@@ -395,7 +414,7 @@ class Drive(pufferlib.PufferEnv):
                 self.truncations[cur:nxt],
                 self.masks[cur:nxt],
                 env_seed,
-                **self._env_init_kwargs(self.map_files[map_ids[i]], nxt - cur),
+                **env_kwargs,
             )
             env_ids.append(env_id)
 
@@ -474,6 +493,7 @@ class Drive(pufferlib.PufferEnv):
             "stop_signs_enabled": self.stop_signs_enabled,
             "yield_signs_enabled": self.yield_signs_enabled,
             "dt": self.dt,
+            "speed_conditioning": self.speed_conditioning,
             "base_max_speed_mps": self.base_max_speed_mps,
             "spawn_initial_speed": self.spawn_initial_speed,
             "goal_speed": self.goal_speed,
@@ -555,6 +575,8 @@ class Drive(pufferlib.PufferEnv):
             binding.vec_reset(self.c_envs)
         self.tick = 0
         self.truncations[:] = 0
+        if self.capture_final_observations:
+            self.final_observation_valid[:] = 0
         if self.capture_replay:
             self._initialize_replay_captures()
         return self.observations, []
@@ -568,6 +590,8 @@ class Drive(pufferlib.PufferEnv):
         if self.capture_replay:
             self._capture_replay_step()
         self.actions[:] = actions
+        if self.capture_final_observations:
+            self.final_observation_valid[:] = 0
         binding.vec_step(self.c_envs)
         self.tick += 1
         info = []
@@ -592,7 +616,15 @@ class Drive(pufferlib.PufferEnv):
                 self.current_num_eval_scenarios = self._next_eval_batch_size()
                 if self.current_num_eval_scenarios == 0:
                     self._eval_exhausted = True
+                    final_observation_info = self._final_observation_info()
+                    if final_observation_info is not None:
+                        info.append(final_observation_info)
                     return (self.observations, self.rewards, self.terminals, self.truncations, info)
+                if self.capture_final_observations:
+                    self._capture_map_resample_final_observations()
+                step_rewards = self.rewards.copy()
+                step_terminals = self.terminals.copy()
+                step_masks = self.masks.copy()
                 binding.vec_close(self.c_envs)
                 # Pairs already replayed this sweep; slice the rest so a deferred
                 # scene resumes exactly where the previous batch stopped.
@@ -635,6 +667,11 @@ class Drive(pufferlib.PufferEnv):
                         if self.eval_scenario_seeds is not None
                         else self.random_seed
                     )
+                    env_kwargs = self._env_init_kwargs(self.map_files[map_ids[i]], nxt - cur)
+                    env_kwargs["capture_final_observations"] = self.capture_final_observations
+                    if self.capture_final_observations:
+                        env_kwargs["final_observations"] = self.final_observations[cur:nxt]
+                        env_kwargs["final_observation_valid"] = self.final_observation_valid[cur:nxt]
                     env_id = binding.env_init(
                         self.observations[cur:nxt],
                         self.actions[cur:nxt],
@@ -643,17 +680,43 @@ class Drive(pufferlib.PufferEnv):
                         self.truncations[cur:nxt],
                         self.masks[cur:nxt],
                         env_seed,
-                        **self._env_init_kwargs(self.map_files[map_ids[i]], nxt - cur),
+                        **env_kwargs,
                     )
                     env_ids.append(env_id)
                 self.c_envs = binding.vectorize(*env_ids)
 
                 binding.vec_reset(self.c_envs)
+                self.rewards[:] = step_rewards
+                self.terminals[:] = step_terminals
+                self.masks[:] = step_masks
                 if self.capture_replay:
                     self._initialize_replay_captures()
-                # Map resampling is an external reset boundary (dataset/map switch). Treat as truncation.
+                # Keep this step's rewards, terminals and masks; only add the external boundary.
                 self.truncations[:] = 1
+        final_observation_info = self._final_observation_info()
+        if final_observation_info is not None:
+            info.append(final_observation_info)
         return (self.observations, self.rewards, self.terminals, self.truncations, info)
+
+    def _capture_map_resample_final_observations(self):
+        active_agent_count = int(self.agent_offsets[-1])
+        valid_slots = self.final_observation_valid[:active_agent_count]
+        missing_slots = np.flatnonzero(valid_slots == 0)
+        self.final_observations[missing_slots] = self.observations[missing_slots]
+        valid_slots[:] = 1
+
+    def _final_observation_info(self):
+        if not self.capture_final_observations:
+            return None
+        env_ids = np.flatnonzero(self.final_observation_valid)
+        if env_ids.size == 0:
+            return None
+        return {
+            "_pufferlib_final_observations": {
+                "env_ids": env_ids,
+                "observations": self.final_observations[env_ids],
+            }
+        }
 
     def get_global_agent_state(self):
         """Get current global state of all active agents.

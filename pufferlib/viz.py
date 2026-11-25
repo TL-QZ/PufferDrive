@@ -13,7 +13,7 @@ import base64
 import struct
 
 from pufferlib.ocean.drive import binding
-from pufferlib.ocean.drive.drive import compute_effective_road_obs_count
+from pufferlib.ocean.drive.drive import compute_effective_road_obs_count, reward_coefficient_count
 
 
 COLORS = {
@@ -476,6 +476,7 @@ def unpack_obs(
     obs_dropout_lane: float = 0.0,
     obs_dropout_boundary: float = 0.0,
     agent_idx: int = 0,
+    speed_conditioning: bool = True,
 ):
     """
     Unpack the flattened observation into ego, map, partner, and traffic-control views.
@@ -507,9 +508,7 @@ def unpack_obs(
     # Extract ego state
     ego_state = obs_flat[:, :ego_dim]
 
-    target_start = ego_dim
-    if reward_conditioning:
-        target_start += binding.NUM_REWARD_COEFS
+    target_start = ego_dim + reward_coefficient_count(reward_conditioning, speed_conditioning)
 
     target_end = target_start + goal_dim
     target_obs = obs_flat[:, target_start:target_end]
@@ -573,6 +572,7 @@ def plot_observation(
     obs_norm_veh_width_m=10.0,
     obs_norm_veh_length_m=15.0,
     obs_norm_road_seg_length_m=5.0,
+    speed_conditioning=True,
 ) -> np.ndarray:
     """Plot observation in ego-centric frame.
 
@@ -584,6 +584,7 @@ def plot_observation(
     ego_state, target_obs, partners_obs, lane_obs, boundary_obs, traffic_controls_obs = unpack_obs(
         obs,
         reward_conditioning=reward_conditioning,
+        speed_conditioning=speed_conditioning,
         num_goals=num_goals,
         obs_slots_partners_n=obs_slots_partners_n,
         obs_slots_lane_n=obs_slots_lane_n,
@@ -876,9 +877,10 @@ def encode_interactive_replay(scenario, replay):
         "traffic_i16": replay["traffic_i16"].astype(np.int16, copy=False),
         "raw_action": replay["raw_action"].astype(np.float32, copy=False),
         "clipped_action": replay["clipped_action"].astype(np.float32, copy=False),
-        "value": replay["value"].astype(np.float32, copy=False),
         "entropy": replay["entropy"].astype(np.float32, copy=False),
     }
+    if replay.get("value") is not None:
+        chunks["value"] = replay["value"].astype(np.float32, copy=False)
     if quantized_observations is not None:
         chunks["obs"] = quantized_observations
     if replay.get("policy_probs") is not None:
@@ -940,7 +942,9 @@ def encode_interactive_replay(scenario, replay):
         "reward_conditioning": bool(env_cfg["reward_conditioning"]),
         "obs_slots_partners_n": int(env_cfg["obs_slots_partners_n"]),
         "ego_dim": int(binding.EGO_FEATURES),
-        "reward_coef_count": int(binding.NUM_REWARD_COEFS),
+        "reward_coef_count": reward_coefficient_count(
+            env_cfg["reward_conditioning"], env_cfg.get("speed_conditioning", True)
+        ),
         "partner_features": int(binding.PARTNER_FEATURES),
         "lane_features": int(binding.LANE_FEATURES),
         "boundary_features": int(binding.BOUNDARY_FEATURES),
@@ -1449,7 +1453,7 @@ self.onmessage = async event => {
             // keyed on captured probs: a discrete policy on the continuous env still records them
             const discrete = !!C.policy_probs;
             const actionDims = H.chunks.raw_action.shape.length > 2 ? H.chunks.raw_action.shape[2] : 1;
-            const key = (discrete ? 'd' : 'c') + actionDims;
+            const key = (discrete ? 'd' : 'c') + actionDims + (C.value ? 'v' : '');
             if (refs && panelKey === key) return;
             panelKey = key;
             const mg = document.getElementById('metrics-grid');
@@ -1457,7 +1461,13 @@ self.onmessage = async event => {
             const pg = document.getElementById('puffer-grid');
             pg.innerHTML = PUFFER_LABELS.map(l=>`<div class="item"><span class="name">${l}</span><span class="num">-</span></div>`).join('');
             const pol = document.getElementById('policy-grid');
-            let html = '<div class="item"><span class="name">value</span><span class="num" data-pol="v">-</span></div><div class="item"><span class="name">entropy</span><span class="num" data-pol="e">-</span></div>';
+            let html = '';
+            if (C.value) {
+                html += '<div class="item"><span class="name">value</span>' +
+                    '<span class="num" data-pol="v">-</span></div>';
+            }
+            html += '<div class="item"><span class="name">entropy</span>' +
+                '<span class="num" data-pol="e">-</span></div>';
             let labels = [];
             if (discrete) {
                 // Probability heatmap over the 2D action grid (rows x cols), index i = row * cols.length + col.
@@ -1485,7 +1495,7 @@ self.onmessage = async event => {
         function updatePolicy(frame, agent) {
             if (agent.slot < 0) return;
             const s = frame * H.active_count + agent.slot;
-            refs.polV.textContent = C.value[s].toFixed(3);
+            if (C.value) refs.polV.textContent = C.value[s].toFixed(3);
             refs.polE.textContent = C.entropy[s].toFixed(3);
             const ab = s * refs.actionDims;
             if (refs.discrete) {

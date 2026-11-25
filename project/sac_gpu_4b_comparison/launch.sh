@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd -- "$DIR/../.." && pwd)"
+usage() { echo "Usage: launch.sh {tes|pql} [--gpus 0,1] [--output-dir PATH] [--no-wandb] [key=value]"; }
+fail() { echo "launch.sh: $1" >&2; exit 2; }
+
+recipe="${1:-}"
+case "$recipe" in
+    tes) gpus=0,1 ;;
+    pql) gpus=2,3 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+shift
+output_dir=""
+no_wandb=false
+overrides=()
+while (($#)); do
+    case "$1" in
+        --gpus) (($# >= 2)) || fail "--gpus requires two IDs"; gpus="$2"; shift 2 ;;
+        --output-dir) (($# >= 2)) || fail "--output-dir requires a path"; output_dir="$2"; shift 2 ;;
+        --no-wandb) no_wandb=true; shift ;;
+        --help|-h) usage; exit 0 ;;
+        *=*) overrides+=("$1"); shift ;;
+        *) fail "unknown argument: $1" ;;
+    esac
+done
+[[ "$gpus" =~ ^[0-9]+,[0-9]+$ ]] || fail "use exactly two numeric GPU IDs"
+IFS=, read -r gpu0 gpu1 <<< "$gpus"
+[[ "$gpu0" != "$gpu1" ]] || fail "GPU IDs must be distinct"
+stamp="$(date -u +%Y%m%dT%H%M%SZ)_$$"
+[[ -n "$output_dir" ]] || output_dir="$DIR/runs/${recipe}_gpu_4b_${stamp}"
+[[ "$output_dir" == /* ]] || output_dir="$ROOT/$output_dir"
+cd "$ROOT"
+python_bin="${PYTHON:-$ROOT/.venv/bin/python}"
+if [[ "$python_bin" == */* ]]; then
+    [[ -x "$python_bin" ]] || fail "Python not executable: $python_bin (set PYTHON=/path/to/python)"
+else
+    command -v "$python_bin" >/dev/null || fail "Python not found: $python_bin"
+fi
+mkdir -p "$output_dir"
+output_dir="$(cd -- "$output_dir" && pwd)"
+trial_dir="$output_dir/trial_98"
+mkdir "$trial_dir"
+mkdir "$trial_dir/learner"
+run_name="$(basename -- "$output_dir")_trial_98"
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export CUDA_VISIBLE_DEVICES="$gpus" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 WANDB_MODE=online
+export SAC_ARTIFACT_DIR="$trial_dir"
+overrides+=("run_name=$run_name" "train.data_dir=$trial_dir/learner")
+[[ "$no_wandb" == true ]] && overrides+=("wandb=false")
+printf 'run=%s recipe=%s gpus=%s output=%s python=%s wandb=%s log=%s\n' \
+    "$run_name" "$recipe" "$gpus" "$output_dir" "$python_bin" \
+    "$([[ "$no_wandb" == true ]] && echo disabled || echo online)" "$trial_dir/console.log"
+"$python_bin" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=2 \
+    --module pufferlib.pufferl_sac train "$DIR/$recipe.yaml" "${overrides[@]}" \
+    2>&1 | tee "$trial_dir/console.log"

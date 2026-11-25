@@ -12,9 +12,11 @@ import pufferlib.utils
 from pufferlib.config_schema import (
     normalize_puffer_drive_benchmarks,
     normalize_puffer_drive_config,
+    normalize_sac_puffer_drive_config,
     puffer_drive_constructor_keys,
     validate_puffer_drive_config,
     validate_puffer_drive_resources,
+    validate_sac_puffer_drive_config,
 )
 
 
@@ -72,21 +74,38 @@ def _resolve_map_indices(map_dir, map_names):
     return indices
 
 
-def validate_training_evaluation_config(args):
+def validate_training_evaluation_config(args, allow_agent_steps=False):
     eval_config = args["eval"]
     train_config = args["train"]
-    evaluation_interval_epochs = train_config["evaluation_interval_epochs"]
-    if evaluation_interval_epochs is None:
+    evaluation_interval_epochs = train_config.get("evaluation_interval_epochs")
+    evaluation_interval_agent_steps = train_config.get("evaluation_interval_agent_steps")
+    if evaluation_interval_agent_steps is not None and not allow_agent_steps:
+        raise pufferlib.APIUsageError(
+            "train.evaluation_interval_agent_steps is supported only for SAC training evaluation"
+        )
+    if evaluation_interval_epochs is not None and evaluation_interval_agent_steps is not None:
+        raise pufferlib.APIUsageError(
+            "Set only one of train.evaluation_interval_epochs and train.evaluation_interval_agent_steps"
+        )
+    if evaluation_interval_epochs is None and evaluation_interval_agent_steps is None:
         return False
 
-    if (
+    if evaluation_interval_epochs is not None and (
         isinstance(evaluation_interval_epochs, bool)
         or not isinstance(evaluation_interval_epochs, int)
         or evaluation_interval_epochs <= 0
     ):
         raise pufferlib.APIUsageError("train.evaluation_interval_epochs must be a positive integer or null")
+    if evaluation_interval_agent_steps is not None and (
+        isinstance(evaluation_interval_agent_steps, bool)
+        or not isinstance(evaluation_interval_agent_steps, int)
+        or evaluation_interval_agent_steps <= 0
+    ):
+        raise pufferlib.APIUsageError(
+            "train.evaluation_interval_agent_steps must be a positive integer or null"
+        )
 
-    evaluation_benchmarks = train_config["evaluation_benchmarks"]
+    evaluation_benchmarks = train_config.get("evaluation_benchmarks")
     if not isinstance(evaluation_benchmarks, str) or not evaluation_benchmarks.strip():
         raise pufferlib.APIUsageError("train.evaluation_benchmarks must select at least one benchmark")
 
@@ -144,9 +163,12 @@ def load_checkpoint_architecture(args):
     checkpoint_config = _load_yaml_mapping(config_path, "checkpoint config")
 
     merged = copy.deepcopy(args)
-    for section in ("policy", "rnn"):
-        values = _require_mapping(checkpoint_config.get(section), f"checkpoint config {section}")
-        merged[section].update(values)
+    policy_values = _require_mapping(checkpoint_config.get("policy"), "checkpoint config policy")
+    merged.setdefault("policy", {}).update(policy_values)
+    checkpoint_rnn = checkpoint_config.get("rnn")
+    if checkpoint_rnn is not None:
+        rnn_values = _require_mapping(checkpoint_rnn, "checkpoint config rnn")
+        merged.setdefault("rnn", {}).update(rnn_values)
     checkpoint_env = _require_mapping(checkpoint_config.get("env"), "checkpoint config env")
     accepted_env_keys = puffer_drive_constructor_keys()
     merged["env"].update({key: value for key, value in checkpoint_env.items() if key in accepted_env_keys})
@@ -154,7 +176,16 @@ def load_checkpoint_architecture(args):
         if key not in checkpoint_config:
             raise pufferlib.APIUsageError(f"Checkpoint config is missing {key}")
         merged[key] = checkpoint_config[key]
-    merged["train"]["use_rnn"] = merged["rnn_name"] is not None
+    if merged["policy_name"] == "DriveSAC" and "base_max_speed_mps" not in checkpoint_env:
+        merged["env"].update(
+            speed_conditioning=False,
+            base_max_speed_mps=40.0,
+            obs_norm_speed_mps=40.0,
+        )
+    if merged["rnn_name"] is not None and checkpoint_rnn is None:
+        raise pufferlib.APIUsageError("Checkpoint config is missing rnn architecture settings")
+    if merged.get("policy_name") != "DriveSAC" and "train" in merged:
+        merged["train"]["use_rnn"] = merged["rnn_name"] is not None
     return merged, config_path
 
 
@@ -223,7 +254,11 @@ def _finalize_benchmark_args(args, cli_overrides, eval_training_render, validati
         args["env"]["compute_eval_metrics"] = True
         args["env"]["resample_frequency"] = args["env"]["scenario_length"]
 
-    args = normalize_puffer_drive_config(args, validation_context)
+    is_sac_config = args.get("policy_name") == "DriveSAC"
+    if is_sac_config:
+        args = normalize_sac_puffer_drive_config(args, validation_context)
+    else:
+        args = normalize_puffer_drive_config(args, validation_context)
     single_agent_replay = (
         args["env"]["simulation_mode"] == "replay" and args["env"]["control_mode"] == "control_sdc_only"
     )
@@ -232,7 +267,10 @@ def _finalize_benchmark_args(args, cli_overrides, eval_training_render, validati
             args["vec"]["num_envs"],
             args["eval"]["max_sdc_replay_workers"],
         )
-    validate_puffer_drive_config(args, validation_context)
+    if is_sac_config:
+        validate_sac_puffer_drive_config(args, validation_context)
+    else:
+        validate_puffer_drive_config(args, validation_context)
     validate_puffer_drive_resources(args, validation_context)
     return args
 

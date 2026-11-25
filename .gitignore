@@ -221,3 +221,5 @@ CLAUDE.local.md
 episode_metrics
 
 /obs
+
+/project/sac_gpu_4b_comparison/runs/

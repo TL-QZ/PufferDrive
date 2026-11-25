@@ -181,6 +181,9 @@ struct Drive {
     unsigned char *terminals;
     unsigned char *truncations;
     unsigned char *masks;
+    float *final_observations;
+    unsigned char *final_observation_valid;
+    bool capture_final_observations;
     // Agents
     Agent *agents;
     int num_controllable_agents;
@@ -227,6 +230,7 @@ struct Drive {
     int init_step;
     float dt;
     float base_max_speed_mps;
+    bool fixed_speed_cap;
     float spawn_initial_speed;
     int dynamics_model;
     int reset_accel_on_stop;
@@ -2321,7 +2325,7 @@ static void generate_reward_coefs(Drive *env, Agent *agent) {
         agent->reward_coefs[REWARD_COEF_THROTTLE] = sample_mixed_uniform(&env->rng_state, 1.25f);
         agent->reward_coefs[REWARD_COEF_STEER] = sample_mixed_uniform(&env->rng_state, 1.25f);
         agent->reward_coefs[REWARD_COEF_ACC] = sample_mixed_uniform(&env->rng_state, 1.5f);
-        agent->reward_coefs[REWARD_COEF_SPEED] = sample_mixed_uniform(&env->rng_state, 1.5f);
+        agent->reward_coefs[REWARD_COEF_SPEED] = env->fixed_speed_cap ? 1.0f : sample_mixed_uniform(&env->rng_state, 1.5f);
     } else {
         agent->reward_coefs[REWARD_COEF_GOAL_RADIUS] = env->goal_radius;
         agent->reward_coefs[REWARD_COEF_GOAL_SPEED] = env->goal_speed;
@@ -3160,7 +3164,7 @@ static int compute_observation_size(Drive *env) {
     return EGO_FEATURES + PARTNER_FEATURES * env->obs_slots_partners_n + LANE_FEATURES * env->obs_slots_lane_kept
         + BOUNDARY_FEATURES * env->obs_slots_boundary_kept
         + TRAFFIC_CONTROL_FEATURES * env->obs_slots_traffic_controls_n + OBS_VALID_COUNT_FEATURES
-        + env->reward_conditioning * NUM_REWARD_COEFS + env->num_goals * GOAL_FEATURES;
+        + env->reward_conditioning * (NUM_REWARD_COEFS - env->fixed_speed_cap) + env->num_goals * GOAL_FEATURES;
 }
 
 void allocate(Drive *env) {
@@ -3821,7 +3825,7 @@ static int write_ego_obs(Drive *env, Agent *ego, float *obs, int obs_idx) {
 static int write_reward_target_obs(Drive *env, Agent *ego, float *obs, int obs_idx) {
     if (env->reward_conditioning) {
         const RewardBound *reward_bounds = env->reward_log_sampling ? REWARD_BOUNDS_LOG : REWARD_BOUNDS;
-        for (int coef_idx = 0; coef_idx < NUM_REWARD_COEFS; coef_idx++) {
+        for (int coef_idx = 0; coef_idx < NUM_REWARD_COEFS - env->fixed_speed_cap; coef_idx++) {
             float lo = reward_bounds[coef_idx].min_val;
             float hi = reward_bounds[coef_idx].max_val;
             float coef = ego->reward_coefs[coef_idx];
@@ -4232,6 +4236,14 @@ static void compute_observations(Drive *env) {
     }
 }
 
+static void capture_final_observations(Drive *env) {
+    float *observations = env->observations;
+    env->observations = env->final_observations;
+    compute_observations(env);
+    env->observations = observations;
+    memset(env->final_observation_valid, 1, env->active_agent_count * sizeof(unsigned char));
+}
+
 static void move_dynamics(Drive *env, int action_idx, int agent_idx) {
     Agent *agent = &env->agents[agent_idx];
     copy_pose_to_prev(agent);
@@ -4585,6 +4597,10 @@ void c_reset(Drive *env) {
 }
 
 void c_step(Drive *env) {
+    if (env->capture_final_observations) {
+        memset(env->final_observation_valid, 0, env->active_agent_count * sizeof(unsigned char));
+    }
+
     // In eval, a scenario is evaluated once: hold the env after its episode
     // ended, so a short episode does not replay and re-emit within the window.
     if (env->eval_mode && env->eval_episode_done) {
@@ -4699,6 +4715,9 @@ void c_step(Drive *env) {
             env->truncations[i] = 1;
         }
         add_log(env);
+        if (env->capture_final_observations) {
+            capture_final_observations(env);
+        }
         if (env->eval_mode) {
             env->eval_episode_done = 1;
             return;
