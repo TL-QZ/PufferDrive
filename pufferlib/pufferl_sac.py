@@ -60,6 +60,7 @@ ACTOR_EXPORT_VERSION = 1
 DEFAULT_ENTROPY_FRACTION = 0.98
 FINAL_OBSERVATIONS_INFO_KEY = "_pufferlib_final_observations"
 DDP = nn.parallel.DistributedDataParallel
+SEQUENCE_ESTIMATORS = ("pql", "retrace")
 
 
 def _is_finite_real(value):
@@ -68,26 +69,30 @@ def _is_finite_real(value):
 
 def _validate_return_estimator(config, replay=None):
     estimator = config.get("return_estimator", "n_step")
-    if estimator not in ("n_step", "pql"):
-        raise ValueError("return_estimator must be n_step or pql")
+    if estimator not in ("n_step", *SEQUENCE_ESTIMATORS):
+        raise ValueError("return_estimator must be n_step, pql or retrace")
     n_steps = config["n_steps"]
     if type(n_steps) is not int or n_steps <= 0:
         raise ValueError("n_steps must be a positive integer")
-    horizon = config.get("pql_horizon", 128)
-    if type(horizon) is not int or horizon <= 0:
-        raise ValueError("pql_horizon must be a positive integer")
-    trace_lambda = config.get("pql_lambda", 0.95)
-    if not _is_finite_real(trace_lambda) or not 0 <= trace_lambda <= 1:
-        raise ValueError("pql_lambda must be in [0, 1]")
+    for name in SEQUENCE_ESTIMATORS:
+        horizon = config.get(f"{name}_horizon", DEFAULT_CONFIG[f"{name}_horizon"])
+        if type(horizon) is not int or horizon <= 0:
+            raise ValueError(f"{name}_horizon must be a positive integer")
+        trace_lambda = config.get(f"{name}_lambda", DEFAULT_CONFIG[f"{name}_lambda"])
+        if not _is_finite_real(trace_lambda) or not 0 <= trace_lambda <= 1:
+            raise ValueError(f"{name}_lambda must be in [0, 1]")
     convention = config.get("pql_entropy_convention", "soft_each_return_endpoint")
     if convention != "soft_each_return_endpoint":
         raise ValueError("PQL requires soft_each_return_endpoint")
-    if estimator == "pql" and n_steps != 1:
-        raise ValueError("PQL requires raw one-step transitions")
-    if estimator == "pql" and replay is not None and (
-        not isinstance(replay, SequenceReplay) or len(replay)
-    ):
-        raise ValueError("PQL requires an empty SequenceReplay")
+    if estimator == "n_step":
+        return estimator
+    if n_steps != 1:
+        raise ValueError(f"{estimator.upper()} requires raw one-step transitions")
+    if replay is not None:
+        if not isinstance(replay, SequenceReplay) or len(replay):
+            raise ValueError(f"{estimator.upper()} requires an empty SequenceReplay")
+        if (replay.behavior_logprobs is not None) != (estimator == "retrace"):
+            raise ValueError(f"Behavior log-probability storage does not match {estimator} replay")
     return estimator
 
 
@@ -172,7 +177,7 @@ DEFAULT_CONFIG = dict(
     env="puffer_drive", device="cpu", seed=0, run_name="sac", batch_size=10_000,
     minibatch_size=256, max_minibatch_size=256, update_epochs=1, n_steps=1,
     return_estimator="n_step", pql_horizon=128, pql_lambda=0.95,
-    pql_entropy_convention="soft_each_return_endpoint",
+    pql_entropy_convention="soft_each_return_endpoint", retrace_horizon=128, retrace_lambda=0.95,
     total_timesteps=None, gamma=0.99, replay_update_ratio=0.1,
     learning_rate=3e-4, critic_learning_rate=3e-4, alpha_learning_rate=3e-4,
     optimizer="adam", adam_beta1=0.9, adam_beta2=0.999, adam_eps=1e-8, adam_weight_decay=0.0,
@@ -602,24 +607,29 @@ class NStepAccumulator:
 
 
 class SequenceReplay:
-    """FIFO replay with generation-checked per-agent links for PQL targets."""
+    """FIFO replay with generation-checked per-agent links for multi-step targets."""
 
     def __init__(
         self, capacity, observation_shape, num_agents, device="cpu", pin_memory=False,
+        *, store_behavior_logprobs=False,
     ):
         for name, value in (("capacity", capacity), ("num_agents", num_agents)):
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
         requested_device = torch.device(device)
-        self._replay = TensorReplay(
+        self.transitions = TensorReplay(
             capacity, observation_shape, requested_device,
             pin_memory and requested_device.type == "cpu",
         )
-        self.capacity = self._replay.capacity
-        self.device = self._replay.device
-        self.pin_memory = self._replay.pin_memory
-        self.observation_shape = self._replay.observation_shape
+        self.capacity = self.transitions.capacity
+        self.device = self.transitions.device
+        self.pin_memory = self.transitions.pin_memory
+        self.observation_shape = self.transitions.observation_shape
         self.num_agents = num_agents
+        self.behavior_logprobs = (
+            torch.empty_like(self.transitions.rewards, pin_memory=self.pin_memory)
+            if store_behavior_logprobs else None
+        )
         self._valid = torch.zeros(capacity, dtype=torch.bool)
         self._generation = torch.zeros(capacity, dtype=torch.int64)
         self._agent_ids = torch.full((capacity,), -1, dtype=torch.int64)
@@ -641,10 +651,14 @@ class SequenceReplay:
         self.last_suffix_length_counts = torch.zeros(1, dtype=torch.int64)
 
     def __len__(self):
-        return len(self._replay)
+        return len(self.transitions)
 
     def get_batch(self, indices):
-        return self._replay.get_batch(indices)
+        return self.transitions.get_batch(indices)
+
+    def get_behavior_actions(self, indices):
+        indices = indices.to(self.device)
+        return self.transitions.actions[indices], self.behavior_logprobs[indices]
 
     def get_sequence_metadata(self, indices):
         indices = torch.as_tensor(indices, device="cpu", dtype=torch.int64)
@@ -686,7 +700,7 @@ class SequenceReplay:
 
     def add_sequence(
         self, agent_ids, observations, actions, rewards, next_observations,
-        discounts, terminals, truncations,
+        discounts, terminals, truncations, *, behavior_logprobs=None,
     ):
         agent_ids = self._agent_id_tensor(agent_ids)
         batch_size = agent_ids.numel()
@@ -706,6 +720,14 @@ class SequenceReplay:
         truncation_values = truncations & ~terminal_values
         discount_values = discounts.clone()
         discount_values[terminal_values.to(self.device)] = 0
+        transition = observations, actions, rewards, next_observations, discount_values
+        fields = list(zip(self.transitions.fields, transition))
+        if self.behavior_logprobs is not None:
+            behavior_logprobs = torch.as_tensor(behavior_logprobs, device=self.device, dtype=torch.float32)
+            if behavior_logprobs.shape != (batch_size,):
+                raise ValueError("Retrace requires one behavior log-probability per action")
+            fields.append((self.behavior_logprobs, behavior_logprobs))
+
         incoming = torch.arange(batch_size, dtype=torch.int64)
         retained_start = max(0, batch_size - self.capacity)
         retained_rows = incoming[retained_start:]
@@ -730,8 +752,7 @@ class SequenceReplay:
         generations = self._generation[retained_slots] + 1
         destination = retained_slots.to(self.device)
         source = retained_rows.to(self.device)
-        fields = (observations, actions, rewards, next_observations, discount_values)
-        for storage, values in zip(self._replay.fields, fields):
+        for storage, values in fields:
             storage[destination] = values[source]
         self._generation[retained_slots] = generations
         self._valid[retained_slots] = True
@@ -757,7 +778,7 @@ class SequenceReplay:
         self._tail_generations[retained_agents[ending]] = -1
         self._insertion_clock += batch_size
         self._next_slot = (start_slot + batch_size) % self.capacity
-        self._replay._size = min(self.capacity, len(self) + retained_count)
+        self.transitions._size = min(self.capacity, len(self) + retained_count)
 
     def build_epoch_batches(self, horizon, logical_batch_size):
         """Shuffle disjoint chain segments into logical batches and local offsets."""
@@ -966,17 +987,9 @@ class SequenceReplay:
         return torch.as_tensor(values, device="cpu", dtype=torch.int64)
 
 
-@torch.no_grad()
-def compute_pql_targets(rewards, discounts, next_values, segment_offsets, trace_lambda):
-    """Scan backward by suffix depth across all segments in the logical batch."""
-    rewards = torch.as_tensor(rewards, dtype=torch.float32)
-    device = rewards.device
-    discounts = torch.as_tensor(discounts, device=device, dtype=torch.float32)
-    next_values = torch.as_tensor(next_values, device=device, dtype=torch.float32)
+def _rows_by_suffix_depth(segment_offsets, device):
+    """Visit packed segments from their last row back to their first."""
     offsets = torch.as_tensor(segment_offsets, device="cpu", dtype=torch.int64)
-    targets = torch.empty_like(rewards)
-    if rewards.numel() == 0:
-        return targets.detach()
     starts = offsets[:-1]
     lengths = offsets[1:] - starts
     maximum_length = int(lengths.max())
@@ -988,7 +1001,20 @@ def compute_pql_targets(rewards, discounts, next_values, segment_offsets, trace_
         group_offsets.append(group_offsets[-1] + int(active.sum()))
     grouped_rows = torch.cat(row_groups).to(device=device)
     for depth in range(1, maximum_length + 1):
-        rows = grouped_rows[group_offsets[depth - 1]:group_offsets[depth]]
+        yield grouped_rows[group_offsets[depth - 1]:group_offsets[depth]]
+
+
+@torch.no_grad()
+def compute_pql_targets(rewards, discounts, next_values, segment_offsets, trace_lambda):
+    """Scan backward by suffix depth across all segments in the logical batch."""
+    rewards = torch.as_tensor(rewards, dtype=torch.float32)
+    device = rewards.device
+    discounts = torch.as_tensor(discounts, device=device, dtype=torch.float32)
+    next_values = torch.as_tensor(next_values, device=device, dtype=torch.float32)
+    targets = torch.empty_like(rewards)
+    if rewards.numel() == 0:
+        return targets.detach()
+    for depth, rows in enumerate(_rows_by_suffix_depth(segment_offsets, device), start=1):
         if depth == 1:
             targets[rows] = rewards[rows] + discounts[rows] * next_values[rows]
         else:
@@ -997,6 +1023,21 @@ def compute_pql_targets(rewards, discounts, next_values, segment_offsets, trace_
                 + trace_lambda * targets[rows + 1]
             )
     return targets.detach()
+
+
+@torch.no_grad()
+def compute_retrace_targets(one_step_targets, discounts, trace_coefficients, recorded_q,
+                           segment_offsets):
+    """Each successor contributes its own clipped correction to the preceding row."""
+    targets = one_step_targets.detach().clone()
+    if targets.numel() == 0:
+        return targets
+    groups = _rows_by_suffix_depth(segment_offsets, targets.device)
+    for rows in itertools.islice(groups, 1, None):
+        successors = rows + 1
+        correction = trace_coefficients[successors] * (targets[successors] - recorded_q[successors])
+        targets[rows] += discounts[rows] * correction
+    return targets
 
 
 NEAR_DETERMINISTIC_PROBABILITY = 0.99
@@ -1726,12 +1767,11 @@ class PuffeSAC:
                 _validate_filter_forward(policy, "actor")
         config = resolve_sac_batch_sizes(config, vecenv)
         _validate_return_estimator(config, replay)
-        if config["return_estimator"] == "pql":
+        if config["return_estimator"] in SEQUENCE_ESTIMATORS:
             if (replay.capacity != config["batch_size"] or replay.num_agents != vecenv.num_agents
                     or replay.observation_shape != tuple(vecenv.single_observation_space.shape)):
                 raise ValueError(
-                    "PQL replay capacity, observation shape and agent count "
-                    "must match configuration"
+                    "Sequence replay capacity, observation shape and agent count must match configuration"
                 )
         if "data_dir" not in config or not config["data_dir"]:
             raise ValueError("SAC requires an explicit data_dir")
@@ -1922,6 +1962,11 @@ class PuffeSAC:
             device=self.device, dtype=torch.float32,
         )
         self.actions = torch.zeros(self.total_agents, device=self.device, dtype=torch.int64)
+        self.pending_behavior_logprobs = None
+        if config["return_estimator"] == "retrace":
+            self.pending_behavior_logprobs = torch.empty_like(self.actions, dtype=torch.float32)
+            self.retrace_coefficient_sum = torch.zeros((), device=self.device, dtype=torch.float64)
+            self.retrace_edge_count = 0
         self.pending = torch.zeros(self.total_agents, device=self.device, dtype=torch.bool)
         self.replay = replay
         self.replay_eviction_order = None
@@ -2177,7 +2222,7 @@ class PuffeSAC:
         n_step_accumulator = self.n_step_accumulator
         if n_step_accumulator is not None:
             n_step_accumulator.clear()
-        if self.config["return_estimator"] == "pql":
+        if self.config["return_estimator"] in SEQUENCE_ESTIMATORS:
             self.replay.clear_links()
         self.stats = defaultdict(list)
         self.last_stats = defaultdict(list)
@@ -2311,19 +2356,22 @@ class PuffeSAC:
         return transitions, metric_infos
 
     @torch.no_grad()
-    def record_actions(self, observations, actions, env_ids):
+    def record_actions(self, observations, actions, env_ids, behavior_logprobs=None):
         """Copy the observations and actions sent for stable agent-slot IDs."""
         observations = torch.as_tensor(observations, device=self.device, dtype=torch.float32)
         actions = torch.as_tensor(actions, device=self.device, dtype=torch.long).reshape(-1)
         env_ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
         self.observations[env_ids] = observations
         self.actions[env_ids] = actions
+        if self.pending_behavior_logprobs is not None:
+            self.pending_behavior_logprobs[env_ids] = behavior_logprobs
         self.pending[env_ids] = True
 
     @torch.no_grad()
     def evaluate(self):
         """Collect policy transitions and replace replay rows for one epoch."""
-        pql_enabled = self.config["return_estimator"] == "pql"
+        estimator = self.config["return_estimator"]
+        sequence_enabled = estimator in SEQUENCE_ESTIMATORS
         n_step_accumulator = self.n_step_accumulator
         if self.device.type == "cuda":
             torch.compiler.cudagraph_mark_step_begin()
@@ -2337,9 +2385,9 @@ class PuffeSAC:
             insert_target = self.batch_size - replay_size
         else:
             insert_target = self.refresh_count
-            if not pql_enabled and self.replay_eviction_order is None:
+            if not sequence_enabled and self.replay_eviction_order is None:
                 self.replay_eviction_order = torch.randperm(replay_size, device="cpu")
-            if not pql_enabled:
+            if not sequence_enabled:
                 refresh_positions = (
                     torch.arange(insert_target, device="cpu") + self.replay_eviction_cursor
                 ) % replay_size
@@ -2371,7 +2419,7 @@ class PuffeSAC:
             transitions, infos = self.observe_transition(
                 observations, rewards, terminals, truncations, infos, env_ids, masks,
             )
-            if pql_enabled:
+            if sequence_enabled:
                 completed = self.pending[env_ids] & masks
                 self.replay.break_chains(env_ids[~completed])
                 transition_ids = env_ids[completed]
@@ -2406,7 +2454,7 @@ class PuffeSAC:
             profile("eval_forward", epoch)
             with self.amp_context:
                 logits = self.policy(observations)
-            actions, _, _, continuous_actions = pytorch.sample_logits(
+            actions, behavior_logprobs, _, continuous_actions = pytorch.sample_logits(
                 logits.float(), env_continuous=self.env_continuous, policy=self.uncompiled_policy
             )
 
@@ -2418,7 +2466,7 @@ class PuffeSAC:
                     transition_count, device=transitions[0].device
                 )[:remaining_quota]
                 transitions = tuple(transition[selected_rows] for transition in transitions)
-                if pql_enabled:
+                if sequence_enabled:
                     retained = torch.zeros(
                         transition_count, dtype=torch.bool, device=transition_ids.device,
                     )
@@ -2432,9 +2480,11 @@ class PuffeSAC:
             transition_count = transitions[0].shape[0]
             if transition_count:
                 profile("eval_copy", epoch)
-                if pql_enabled:
+                if sequence_enabled:
                     self.replay.add_sequence(
                         transition_ids, *transitions, transition_terminals, transition_truncations,
+                        behavior_logprobs=(self.pending_behavior_logprobs[transition_ids]
+                            if estimator == "retrace" else None),
                     )
                 elif replay_size < self.batch_size:
                     self.replay.add(*transitions)
@@ -2466,7 +2516,7 @@ class PuffeSAC:
 
             # Copy before send can overwrite shared observations. Keep the final pending send.
             profile("eval_copy", epoch)
-            self.record_actions(observations, actions, env_ids)
+            self.record_actions(observations, actions, env_ids, behavior_logprobs)
             profile("env", epoch)
             if self.env_continuous:
                 self.vecenv.send(continuous_actions.detach().cpu().numpy())
@@ -2593,46 +2643,67 @@ class PuffeSAC:
 
     @torch.no_grad()
     def _compute_targets(self, mb_rewards, mb_next_obs, mb_discounts):
-        next_value = self._compute_next_values(mb_next_obs)
+        next_value, _, _ = self._soft_bootstrap(mb_next_obs)
         return mb_rewards + mb_discounts * next_value
 
     @torch.no_grad()
-    def _compute_next_values(self, mb_next_obs):
-        """Discrete soft bootstrap shared by fixed-n and Peng lambda returns."""
+    def _soft_bootstrap(self, next_obs):
+        """Return V and its per-action terms from the same actor and target-critic pass."""
         with self.amp_context:
-            logits = self.policy(mb_next_obs)
-            next_q1, next_q2 = self.target_critic(mb_next_obs)
+            logits = self.policy(next_obs)
+            q1, q2 = self.target_critic(next_obs)
         logprobs = F.log_softmax(logits.float(), dim=-1)
-        probs = logprobs.exp()
-        next_q1 = next_q1.float()
-        next_q2 = next_q2.float()
-        minimum_next_q = torch.minimum(next_q1, next_q2)
+        minimum_q = torch.minimum(q1.float(), q2.float())
+        soft_q = minimum_q
         if self.config["critic_entropy_in_target"]:
-            minimum_next_q = minimum_next_q - self.alpha * logprobs
-        return (probs * minimum_next_q).sum(-1)
+            soft_q = minimum_q - self.alpha * logprobs
+        return (logprobs.exp() * soft_q).sum(-1), logprobs, minimum_q
+
+    def _sequence_bootstraps(self, slots, selected):
+        """Evaluate selected successor states within their original microbatch boundaries."""
+        for start in range(0, slots.numel(), self.max_minibatch_size):
+            rows = selected[start:start + self.max_minibatch_size].nonzero(as_tuple=True)[0] + start
+            if rows.numel():
+                next_obs = self.replay.transitions.next_observations[slots[rows]]
+                next_obs = next_obs.to(self.device, non_blocking=True)
+                yield rows.to(self.device), self._soft_bootstrap(next_obs)
 
     @torch.no_grad()
-    def _prepare_pql_targets(self, replay_indices, segment_offsets):
-        """Freeze scalar returns for a logical batch before gradient microbatches."""
-        row_count = replay_indices.numel()
-        rewards = torch.empty(row_count, device=self.device, dtype=torch.float32)
-        discounts = torch.empty_like(rewards)
+    def _prepare_sequence_targets(self, replay_indices, segment_offsets):
+        """Freeze scalar returns for a logical batch before filtering or gradient microbatches."""
+        slots = replay_indices.to(self.replay.device)
+        rewards = self.replay.transitions.rewards[slots].to(self.device)
+        replay_discounts = self.replay.transitions.discounts[slots]
+        bootstrap = replay_discounts != 0
+        discounts = replay_discounts.to(self.device)
         next_values = torch.zeros_like(rewards)
-        for start in range(0, row_count, self.max_minibatch_size):
-            end = min(start + self.max_minibatch_size, row_count)
-            _, _, chunk_rewards, next_obs, chunk_discounts = self.replay.get_batch(
-                replay_indices[start:end]
-            )
-            rewards[start:end] = chunk_rewards.to(self.device, non_blocking=True)
-            discounts[start:end] = chunk_discounts.to(self.device, non_blocking=True)
-            bootstrap_rows = chunk_discounts != 0
-            if bootstrap_rows.any():
-                bootstrap_obs = next_obs[bootstrap_rows].to(self.device, non_blocking=True)
-                values = self._compute_next_values(bootstrap_obs)
-                next_values[start:end][bootstrap_rows.to(self.device)] = values
-        return compute_pql_targets(
-            rewards, discounts, next_values, segment_offsets, self.config["pql_lambda"],
-        )
+        if self.config["return_estimator"] == "pql":
+            for rows, (values, _, _) in self._sequence_bootstraps(slots, bootstrap):
+                next_values[rows] = values
+            return compute_pql_targets(
+                rewards, discounts, next_values, segment_offsets, self.config["pql_lambda"])
+
+        # Linked rows also supply the next action's ratio when gamma is zero.
+        linked = torch.ones_like(bootstrap)
+        linked[segment_offsets[1:] - 1] = False
+        bootstrap |= linked
+        linked = linked.to(self.device)
+        actions, log_mu = (field.to(self.device) for field in self.replay.get_behavior_actions(slots))
+        coefficients = torch.zeros_like(rewards)
+        recorded_q = torch.empty_like(rewards)
+        for rows, (values, logprobs, minimum_q) in self._sequence_bootstraps(slots, bootstrap):
+            next_values[rows] = values
+            has_successor = linked[rows]
+            successors = rows[has_successor] + 1
+            next_actions = actions[successors]
+            recorded_q[successors] = minimum_q[has_successor, next_actions]
+            log_ratio = logprobs[has_successor, next_actions] - log_mu[successors]
+            coefficients[successors] = self.config["retrace_lambda"] * log_ratio.clamp_max(0).exp()
+
+        self.retrace_coefficient_sum += coefficients.sum(dtype=torch.float64)
+        self.retrace_edge_count += slots.numel() - (len(segment_offsets) - 1)
+        return compute_retrace_targets(
+            rewards + discounts * next_values, discounts, coefficients, recorded_q, segment_offsets)
 
     @torch.no_grad()
     def _prepare_n_step_targets(self, replay_indices):
@@ -2912,7 +2983,8 @@ class PuffeSAC:
 
     def _train_sac_transition(self, losses, profile, epoch):
         experience_filter = self.experience_filter
-        pql_enabled = self.config["return_estimator"] == "pql"
+        estimator = self.config["return_estimator"]
+        sequence_enabled = estimator in SEQUENCE_ESTIMATORS
         if self.config["log_collapse_diagnostics"]:
             diagnostics = self._collapse_diagnostics_tracker
             if diagnostics is None:
@@ -2933,18 +3005,18 @@ class PuffeSAC:
         for logical_update_idx in range(total_minibatches):
             minibatch_idx = logical_update_idx % minibatches_per_epoch
             if minibatch_idx == 0:
-                if pql_enabled:
+                if sequence_enabled:
                     sequence_batches = self.replay.build_epoch_batches(
-                        self.config["pql_horizon"], self.minibatch_size,
+                        self.config[f"{estimator}_horizon"], self.minibatch_size,
                     )
                 else:
                     replay_indices = torch.randperm(replay_size, device="cpu")
             start_idx = minibatch_idx * self.minibatch_size
-            if pql_enabled:
+            if sequence_enabled:
                 mb_indices, segment_offsets = sequence_batches[minibatch_idx]
                 if experience_filter is not None:
                     profile("filter_target", epoch)
-                pql_targets = self._prepare_pql_targets(mb_indices, segment_offsets)
+                sequence_targets = self._prepare_sequence_targets(mb_indices, segment_offsets)
                 if experience_filter is not None:
                     profile("filter_score", epoch)
             else:
@@ -2973,8 +3045,8 @@ class PuffeSAC:
                         else nullcontext()
                     )
                     with sync_context:
-                        if pql_enabled:
-                            mb_targets = pql_targets[micro_start:micro_start + micro_count]
+                        if sequence_enabled:
+                            mb_targets = sequence_targets[micro_start:micro_start + micro_count]
                         else:
                             mb_targets = self._compute_targets(
                                 mb_rewards, mb_next_obs, mb_discounts,
@@ -3006,8 +3078,8 @@ class PuffeSAC:
                     target=target_value,
                 )
             else:
-                if pql_enabled:
-                    filter_targets = pql_targets
+                if sequence_enabled:
+                    filter_targets = sequence_targets
                 else:
                     profile("filter_target", epoch)
                     filter_targets = self._prepare_n_step_targets(mb_indices)
@@ -3270,14 +3342,23 @@ class PuffeSAC:
         }
         if experience_filter is not None:
             logs.update(experience_filter.metrics())
-        if self.config["return_estimator"] == "pql":
+        estimator = self.config["return_estimator"]
+        if estimator in SEQUENCE_ESTIMATORS:
             # Distribution summaries are explicitly rank-local, not averaged quantiles.
             logs.update({
-                "sac/pql_horizon": self.config["pql_horizon"],
-                "sac/pql_lambda": self.config["pql_lambda"],
-                **{f"replay/pql_rank0/{key}": value
+                f"sac/{estimator}_horizon": self.config[f"{estimator}_horizon"],
+                f"sac/{estimator}_lambda": self.config[f"{estimator}_lambda"],
+                **{f"replay/{estimator}_rank0/{key}": value
                    for key, value in self.replay.last_plan_metrics.items()},
             })
+        if estimator == "retrace":
+            logs["replay/retrace_rank0/edge_count"] = self.retrace_edge_count
+            if self.retrace_edge_count:
+                logs["replay/retrace_rank0/mean_coefficient"] = (
+                    self.retrace_coefficient_sum.item() / self.retrace_edge_count)
+            self.retrace_coefficient_sum.zero_()
+            self.retrace_edge_count = 0
+        elif estimator == "pql":
             suffix_counts = self.replay.last_suffix_length_counts[1:].to(torch.float64)
             if suffix_counts.sum() > 0:
                 tail_weights = self.config["pql_lambda"] ** torch.arange(
@@ -3309,7 +3390,7 @@ class PuffeSAC:
         self.nstep_logged_horizon_sum = 0
         self.nstep_logged_insert_count = 0
         self.nstep_logged_quota_discarded = 0
-        if self.config["return_estimator"] == "pql":
+        if self.config["return_estimator"] in SEQUENCE_ESTIMATORS:
             self.replay.reset_collection_metrics()
         if self.rank != 0:
             return None
@@ -3627,9 +3708,12 @@ def train(env_name="puffer_drive", args=None, vecenv=None, policy=None, critic=N
                 placement = dict(device="cpu" if on_cpu else device,
                     pin_memory=on_cpu and torch.device(device).type == "cuda")
                 shape = vecenv.single_observation_space.shape
-                if config.get("return_estimator", "n_step") == "pql":
-                    replay = SequenceReplay(config["batch_size"], shape,
-                        num_agents=vecenv.num_agents, **placement)
+                estimator = config.get("return_estimator", "n_step")
+                if estimator in SEQUENCE_ESTIMATORS:
+                    replay = SequenceReplay(
+                        config["batch_size"], shape, vecenv.num_agents,
+                        store_behavior_logprobs=estimator == "retrace", **placement,
+                    )
                 else:
                     replay = TensorReplay(config["batch_size"], shape, **placement)
             config["action_count"] = policy.action_count

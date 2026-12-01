@@ -1,0 +1,55 @@
+{
+  "episodes": 5000,
+  "all_map_seed_sets_match": true,
+  "identical_carla_map_files": {
+    "opendrive__Town01.bin": "f9588f53e99992079b410e9698aa134f5e76ced2571e5258491dcdcb991b5d0b",
+    "opendrive__Town02.bin": "344e7403a7640f295a7699a7079be5fdf021e598a7717b158fbff356afe7f21c",
+    "opendrive__Town03.bin": "a3c7236c33a73ea56790eef78446f464f5446e12727268f1901200ba5b10e983",
+    "opendrive__Town04.bin": "542335b3a50397ad2fa768802305d653b35a44213d20d886aac9ab7ec9d6c660",
+    "opendrive__Town05.bin": "a374442906513ea0f4b3375e5dc27319a316d6920eae22073cc3eda037188024",
+    "opendrive__Town06.bin": "e8543ba8ef3a20421a4dace873053c091366d5673829602c04d4a0950c7a5221",
+    "opendrive__Town07.bin": "1b849de376ef5b427ed8723003d14daa30e48a37ab88293a66f3878152799c32",
+    "opendrive__Town10HD.bin": "ed7a0660c297d12abe65eae3a38c6f46ca1020528d240243599ca36969374d5c"
+  },
+  "previous_results_sha256": "00dfb8a18059bcb2399eb3048d207731bea2c286feb7fa942e92f67dd99b862a",
+  "checks": [
+    {
+      "case": "ppo",
+      "episodes": 1000,
+      "unique_map_seed_pairs": 1000,
+      "metrics_recomputed": 40
+    },
+    {
+      "case": "tes_gpu4b",
+      "episodes": 1000,
+      "unique_map_seed_pairs": 1000,
+      "metrics_recomputed": 40
+    },
+    {
+      "case": "pql_gpu4b",
+      "episodes": 1000,
+      "unique_map_seed_pairs": 1000,
+      "metrics_recomputed": 40
+    },
+    {
+      "case": "retrace_h128",
+      "episodes": 1000,
+      "unique_map_seed_pairs": 1000,
+      "metrics_recomputed": 42,
+      "checkpoint": "../../sac_retrace_4b_round1/runs/retrace_4b_round1_20261128T203041Z/trial_98/learner/final_model.pt",
+      "checkpoint_sha256": "24510560ae8988c34798e5ac21ce72f30ebf3c91806013e7c2133e73540369b2",
+      "checkpoint_config_sha256": "9f71eff6309e351b49487084a274b39e0dad88aed20bda45e9a873fbdce697ce",
+      "catalog_sha256": "67debd0252995c3e292b3100c7525e1397c6b709f2a32320413813a14ce378aa"
+    },
+    {
+      "case": "retrace_h64",
+      "episodes": 1000,
+      "unique_map_seed_pairs": 1000,
+      "metrics_recomputed": 42,
+      "checkpoint": "../../sac_retrace_4b_round1/runs/retrace_h64_gpu_4b_20261128T215445Z_1101504/trial_98/learner/final_model.pt",
+      "checkpoint_sha256": "49ad9705b3c1d35f97a6ec95334bd2c7f11f52795dc6d534a75d3efa34f2eb47",
+      "checkpoint_config_sha256": "d3efd2ebacf5bc3cde3df51ec74f66d6a5bb5fb61902d4e5c55f4150c9d3cfa6",
+      "catalog_sha256": "67debd0252995c3e292b3100c7525e1397c6b709f2a32320413813a14ce378aa"
+    }
+  ]
+}

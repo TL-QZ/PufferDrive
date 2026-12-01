@@ -223,3 +223,5 @@ episode_metrics
 /obs
 
 /project/sac_gpu_4b_comparison/runs/
+/project/sac_retrace_4b_round1/runs/
+/project/sac_multi_step_4b_round1/runs/

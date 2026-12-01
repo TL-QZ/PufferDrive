@@ -2,7 +2,7 @@
 load_model_path: null
 load_id: null
 wandb: true
-wandb_project: pufferdrive_vanilla_sac_tuning
+wandb_project: pufferdrive_sac_re_implement_nov
 wandb_group: pql_official_round2_gpu_1ep_highlr
 run_name: pql_trial_98
 neptune: false
@@ -21,8 +21,8 @@ rnn_name: null
 train:
   seed: 0
   final_model_name: final_model.pt
-  evaluation_interval_epochs: 2
-  evaluation_interval_agent_steps: null
+  evaluation_interval_epochs: null
+  evaluation_interval_agent_steps: 32768000
   evaluation_benchmarks: carla_fast
   torch_deterministic: false
   cpu_offload: false
