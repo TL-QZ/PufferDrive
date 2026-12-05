@@ -225,3 +225,6 @@ episode_metrics
 /project/sac_gpu_4b_comparison/runs/
 /project/sac_retrace_4b_round1/runs/
 /project/sac_multi_step_4b_round1/runs/
+/project/*/results/
+/project/sac_all_evaluations/carla_1000_eval/
+/project/sac_entropy_tuning/runs/
