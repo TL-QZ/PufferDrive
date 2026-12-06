@@ -1,10 +1,10 @@
-# Round-1 4B TES with 8-step discounted rewards.
+# Shared PQL128 training recipe for the two-GPU entropy sweep.
 load_model_path: null
 load_id: null
 wandb: true
 wandb_project: pufferdrive_sac_re_implement_nov
-wandb_group: sac_multi_step_4b_round1
-run_name: tes_n8_4b_round1_trial_98
+wandb_group: sac_entropy_tuning
+run_name: pql128_entropy_base
 neptune: false
 neptune_name: pufferai
 neptune_project: ablations
@@ -31,65 +31,68 @@ train:
   anneal_lr: true
   amp: true
   precision: bfloat16
-  total_timesteps: 4000000000
+  total_timesteps: 2000000000
+  lr_schedule_timesteps: 4000000000
   learning_rate: 0.0005
   gamma: 0.999
   update_epochs: 1
   max_grad_norm: 0.5
+  log_collapse_diagnostics: true
   adam_beta1: 0.9
   adam_beta2: 0.999
   adam_eps: 1.0e-08
   adam_weight_decay: 0.01
-  data_dir: experiments/sac_multi_step_4b_round1/tes_n8/trial_98/learner
+  data_dir: project/sac_entropy_tuning/runs/${run_name}/learner
   resume_state_path: null
   checkpoint_interval: null
-  minibatch_size: 128000
+  minibatch_size: 64000
   max_minibatch_size: 64000
   compile: true
   compile_mode: default
   compile_fullgraph: false
   fresh_run: true
-  batch_size: 2048000
-  replay_update_ratio: 0.3333333333333333
+  bptt_horizon: 128
+  return_estimator: pql
+  pql_lambda: 0.95
+  pql_entropy_convention: soft_each_return_endpoint
+  critic_entropy_in_target: true
+  batch_size: auto
   critic_learning_rate: 0.0005
   alpha_learning_rate: 0.0003
+  normalize_actor_q: false
   initial_alpha: 0.1
   learn_alpha: true
-  critic_entropy_in_target: true
   target_entropy: 1.863680
   target_entropy_schedule: adaptive
   target_entropy_ema_decay: 0.999
   target_entropy_mean_threshold: 0.01
-  target_entropy_std_threshold: 0.05
+  target_entropy_std_threshold: 0.025
   target_entropy_decay_factor: 0.9
-  target_entropy_required_count: 200
+  target_entropy_required_count: 2000
   target_entropy_force_decay_steps: 500000000
   tau: 0.005
-  n_steps: 8
-  return_estimator: n_step
-  log_collapse_diagnostics: false
   experience_filter:
     enabled: false
 
 vec:
   backend: Multiprocessing
-  num_envs: 20
+  num_envs: 21
   num_workers: auto
-  batch_size: 10
+  batch_size: auto
   zero_copy: true
   seed: 42
 
 env:
   simulation_mode: gigaflow
-  # Agent slots per Drive instance, as in the effective TES trial-98 config.
-  num_agents: 3200
+  # Agent slots per Drive instance, as in the effective PQL trial-98 config.
+  num_agents: 800
   min_agents_per_env: 1
   max_agents_per_env: 120
   action_type: continuous
   dynamics_model: jerk
   reset_accel_on_stop: false
   dt: 0.3
-  capture_final_observations: true
+  capture_final_observations: false
   # Pinned-upstream defaults changed; retain the original speed behavior/layout.
   base_max_speed_mps: 40.0
   speed_conditioning: false
@@ -203,7 +206,7 @@ rnn: {}
 eval:
   num_agents: 128
   max_sdc_replay_workers: 4
-  benchmark_config: project/sac_multi_step_4b_round1/evaluation_benchmarks.yaml
+  benchmark_config: project/sac_entropy_tuning/evaluation_benchmarks.yaml
   benchmarks: null
   output_name: null
   output_dir_name: eval

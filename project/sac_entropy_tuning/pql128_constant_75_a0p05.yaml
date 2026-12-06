@@ -1,0 +1,10 @@
+defaults:
+  - pql128_base
+  - _self_
+
+run_name: pql128_constant_75_a0p05
+train:
+  initial_alpha: 0.05
+  target_entropy: 1.863680000
+  target_entropy_schedule: constant
+  target_entropy_force_decay_steps: null

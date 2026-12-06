@@ -1,0 +1,7 @@
+defaults:
+  - pql128_base
+  - _self_
+
+run_name: pql128_normalized_q
+train:
+  normalize_actor_q: true

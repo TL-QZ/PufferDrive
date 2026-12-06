@@ -1,0 +1,9 @@
+defaults:
+  - pql128_base
+  - _self_
+
+run_name: pql128_adaptive_95_a0p1
+train:
+  initial_alpha: 0.1
+  target_entropy: 2.360661317
+  target_entropy_schedule: adaptive

@@ -54,46 +54,28 @@ finally:
     signal.signal(signal.SIGINT, interrupt_handler)
 
 
-STATE_VERSION = 5
+STATE_VERSION = 6
 ACTOR_EXPORT_FORMAT = "pufferdrive-sac-actor"
 ACTOR_EXPORT_VERSION = 1
 DEFAULT_ENTROPY_FRACTION = 0.98
 FINAL_OBSERVATIONS_INFO_KEY = "_pufferlib_final_observations"
 DDP = nn.parallel.DistributedDataParallel
-SEQUENCE_ESTIMATORS = ("pql", "retrace")
+ROLLOUT_GROUPS = 3
+ACTOR_Q_STD_FLOOR = 1e-6
 
 
 def _is_finite_real(value):
     return isinstance(value, numbers.Real) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _validate_return_estimator(config, replay=None):
-    estimator = config.get("return_estimator", "n_step")
-    if estimator not in ("n_step", *SEQUENCE_ESTIMATORS):
+def _validate_return_estimator(config):
+    if config["return_estimator"] not in ("n_step", "pql", "retrace"):
         raise ValueError("return_estimator must be n_step, pql or retrace")
-    n_steps = config["n_steps"]
-    if type(n_steps) is not int or n_steps <= 0:
-        raise ValueError("n_steps must be a positive integer")
-    for name in SEQUENCE_ESTIMATORS:
-        horizon = config.get(f"{name}_horizon", DEFAULT_CONFIG[f"{name}_horizon"])
-        if type(horizon) is not int or horizon <= 0:
-            raise ValueError(f"{name}_horizon must be a positive integer")
-        trace_lambda = config.get(f"{name}_lambda", DEFAULT_CONFIG[f"{name}_lambda"])
-        if not _is_finite_real(trace_lambda) or not 0 <= trace_lambda <= 1:
-            raise ValueError(f"{name}_lambda must be in [0, 1]")
-    convention = config.get("pql_entropy_convention", "soft_each_return_endpoint")
-    if convention != "soft_each_return_endpoint":
+    for key in ("pql_lambda", "retrace_lambda"):
+        if not _is_finite_real(config[key]) or not 0 <= config[key] <= 1:
+            raise ValueError(f"{key} must be in [0, 1]")
+    if config["pql_entropy_convention"] != "soft_each_return_endpoint":
         raise ValueError("PQL requires soft_each_return_endpoint")
-    if estimator == "n_step":
-        return estimator
-    if n_steps != 1:
-        raise ValueError(f"{estimator.upper()} requires raw one-step transitions")
-    if replay is not None:
-        if not isinstance(replay, SequenceReplay) or len(replay):
-            raise ValueError(f"{estimator.upper()} requires an empty SequenceReplay")
-        if (replay.behavior_logprobs is not None) != (estimator == "retrace"):
-            raise ValueError(f"Behavior log-probability storage does not match {estimator} replay")
-    return estimator
 
 
 class AdaptiveTargetEntropyController:
@@ -174,16 +156,16 @@ class AdaptiveTargetEntropyController:
 
 
 DEFAULT_CONFIG = dict(
-    env="puffer_drive", device="cpu", seed=0, run_name="sac", batch_size=10_000,
-    minibatch_size=256, max_minibatch_size=256, update_epochs=1, n_steps=1,
-    return_estimator="n_step", pql_horizon=128, pql_lambda=0.95,
-    pql_entropy_convention="soft_each_return_endpoint", retrace_horizon=128, retrace_lambda=0.95,
-    total_timesteps=None, gamma=0.99, replay_update_ratio=0.1,
+    env="puffer_drive", device="cpu", seed=0, run_name="sac", batch_size="auto",
+    minibatch_size=256, max_minibatch_size=256, update_epochs=1, bptt_horizon=2,
+    return_estimator="n_step", pql_lambda=0.95,
+    pql_entropy_convention="soft_each_return_endpoint", retrace_lambda=0.95,
+    total_timesteps=None, lr_schedule_timesteps=None, gamma=0.99,
     learning_rate=3e-4, critic_learning_rate=3e-4, alpha_learning_rate=3e-4,
     optimizer="adam", adam_beta1=0.9, adam_beta2=0.999, adam_eps=1e-8, adam_weight_decay=0.0,
     max_grad_norm=None, amp=False, precision="float32", compile=False, compile_mode="default",
     compile_fullgraph=False, cpu_offload=True,
-    initial_alpha=0.2, learn_alpha=True, critic_entropy_in_target=True,
+    initial_alpha=0.2, learn_alpha=True, critic_entropy_in_target=True, normalize_actor_q=False,
     target_entropy=None, target_entropy_schedule="constant", target_entropy_ema_decay=0.999,
     target_entropy_mean_threshold=0.01, target_entropy_std_threshold=0.05,
     target_entropy_decay_factor=0.9, target_entropy_required_count=None,
@@ -234,25 +216,23 @@ CHECKPOINT_ENV_KEYS = frozenset({
 })
 
 
-def resolve_sac_batch_sizes(config, vecenv):
-    capacity = config.get("batch_size", DEFAULT_CONFIG["batch_size"])
-    logical = config.get("minibatch_size", DEFAULT_MINIBATCH_SIZE)
-    micro = config.get("max_minibatch_size", DEFAULT_MINIBATCH_SIZE)
-    for key, value in (("batch_size", capacity), ("minibatch_size", logical)):
-        if value != "auto" and (type(value) is not int or value <= 0):
-            raise ValueError(f"{key} must be a positive integer or auto")
-    if type(micro) is not int or micro <= 0:
-        raise ValueError("max_minibatch_size must be a positive integer")
+def resolve_sac_batch_sizes(config, total_agents):
+    horizon = config["bptt_horizon"]
+    if type(horizon) is not int or horizon < 2:
+        raise ValueError("train.bptt_horizon needs at least two receive columns")
+    capacity = total_agents * horizon
+    if config["batch_size"] not in ("auto", capacity):
+        raise ValueError("train.batch_size must be auto or total_agents * bptt_horizon")
+    logical = config["minibatch_size"]
     if logical == "auto":
-        logical = DEFAULT_MINIBATCH_SIZE
-        if capacity != "auto":
-            logical = min(logical, capacity)
-    if capacity == "auto":
-        capacity = max(vecenv.agents_per_batch, logical)
-    return dict(config, batch_size=capacity, minibatch_size=logical, max_minibatch_size=micro)
+        logical = min(DEFAULT_MINIBATCH_SIZE, total_agents * (horizon - 1))
+    for size in (logical, config["max_minibatch_size"]):
+        if type(size) is not int or size <= 0:
+            raise ValueError("SAC minibatch sizes must be positive integers")
+    return dict(config, batch_size=capacity, minibatch_size=logical)
 
 
-def load_config(env_name="puffer_drive", config_dir=None, overrides=None, *, recipe=None):
+def load_config(env_name="puffer_drive", config_dir=None, overrides=None, *, recipe=None, actor_only=False):
     """Compose a standalone recipe, or the small default Drive SAC configuration."""
     if env_name != "puffer_drive":
         raise ValueError(f"Drive SAC does not support {env_name!r}")
@@ -263,6 +243,7 @@ def load_config(env_name="puffer_drive", config_dir=None, overrides=None, *, rec
         config_dir, config_name = recipe.parent, recipe.name
     elif not (config_dir / f"{config_name}.yaml").is_file():
         base = OmegaConf.load(config_dir / "puffer_drive.yaml")
+        base.vec.update(num_envs=ROLLOUT_GROUPS, batch_size="auto")
         base.train = {key: value for key, value in DEFAULT_CONFIG.items() if key != "env"}
         base.train.update(seed=42, total_timesteps=1_000_000,
             data_dir="experiments/puffer_drive_sac", evaluation_interval_epochs=None,
@@ -274,15 +255,14 @@ def load_config(env_name="puffer_drive", config_dir=None, overrides=None, *, rec
             "critic_learning_rate": (1e-4, 3e-4, 1e-3),
             "initial_alpha": (0.05, 0.2, 0.5),
             "tau": (0.001, 0.005, 0.02),
-            "replay_update_ratio": (0.05, 0.1, 0.5),
         }
         search = {key: dict(min=low, mean=mean, max=high, scale="auto",
-            distribution="logit_normal" if key in ("tau", "replay_update_ratio") else "log_normal")
+            distribution="logit_normal" if key == "tau" else "log_normal")
             for key, (low, mean, high) in search_ranges.items()}
         base.sweep = dict(
             method="Random", metric="score", goal="maximize", downsample=5, train=search)
         base.controlled_exp = dict(train=dict(initial_alpha=dict(values=[0.1, 0.2]),
-            tau=dict(values=[0.005, 0.01]), replay_update_ratio=dict(values=[0.05, 0.1])))
+            tau=dict(values=[0.005, 0.01])))
         base.profile = dict(total_timesteps=20000)
         base.autotune = dict(max_envs=32, model_forward_s=0.0, max_env_ram_gb=16,
             max_batch_vram_gb=0.05, time_per_test=2)
@@ -293,7 +273,7 @@ def load_config(env_name="puffer_drive", config_dir=None, overrides=None, *, rec
     args = OmegaConf.to_container(cfg, resolve=True, enum_to_str=True, throw_on_missing=True)
     args.setdefault("rnn", {})
     unknown = args["train"].keys() - SAC_TRAIN_KEYS - SAC_EVALUATION_KEYS
-    if unknown:
+    if unknown and not actor_only:
         raise ValueError(f"Unknown SAC training settings: {sorted(unknown)}")
     return args
 
@@ -357,687 +337,6 @@ class DriveSACCritic(nn.Module):
         q1 = self.q1_head(self.q1_backbone(observations, self.ego_dim))
         q2 = self.q2_head(self.q2_backbone(observations, self.ego_dim))
         return q1, q2
-
-
-class TensorReplay:
-    """Fixed-capacity transition storage; fields follow learner batch order."""
-
-    def __init__(self, capacity, observation_shape, device="cpu", pin_memory=False):
-        if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity <= 0:
-            raise ValueError("capacity must be a positive integer")
-        self.capacity = capacity
-        self.observation_shape = tuple(observation_shape)
-        self.device = torch.device(device)
-        self.pin_memory = bool(pin_memory and self.device.type == "cpu")
-        placement = dict(device=self.device, pin_memory=self.pin_memory)
-        self.observations = torch.empty(
-            (capacity, *observation_shape), dtype=torch.float32, **placement)
-        self.actions = torch.empty(capacity, dtype=torch.int64, **placement)
-        self.rewards = torch.empty(capacity, dtype=torch.float32, **placement)
-        self.next_observations = torch.empty_like(self.observations, **placement)
-        self.discounts = torch.empty(capacity, dtype=torch.float32, **placement)
-        self.fields = (self.observations, self.actions, self.rewards,
-            self.next_observations, self.discounts)
-        self._size = 0
-
-    def __len__(self):
-        return self._size
-
-    def add(self, observations, actions, rewards, next_observations, discounts):
-        batch_size = observations.shape[0]
-        end = self._size + batch_size
-        if end > self.capacity:
-            raise ValueError(
-                f"Replay capacity exceeded: cannot append {batch_size} rows "
-                f"to {self._size} of {self.capacity} occupied slots"
-            )
-        destination = slice(self._size, end)
-        transition = observations, actions, rewards, next_observations, discounts
-        for storage, values in zip(self.fields, transition):
-            storage[destination].copy_(values)
-        self._size = end
-
-    def replace(self, indices, observations, actions, rewards, next_observations, discounts):
-        indices = indices.to(device=self.device)
-        transition = observations, actions, rewards, next_observations, discounts
-        for storage, values in zip(self.fields, transition):
-            storage[indices] = values.to(device=self.device)
-
-    def get_batch(self, indices):
-        indices = indices.to(device=self.device)
-        if not self.pin_memory:
-            return tuple(storage[indices] for storage in self.fields)
-        batches = []
-        for storage in self.fields:
-            batch = torch.empty(
-                (indices.numel(), *storage.shape[1:]), dtype=storage.dtype,
-                device=self.device, pin_memory=True,
-            )
-            torch.index_select(storage, 0, indices, out=batch)
-            batches.append(batch)
-        return tuple(batches)
-
-
-class NStepAccumulator:
-    """Build per-agent n-step rows and flush shorter suffixes at boundaries."""
-
-    def __init__(
-        self, num_agents, observation_shape, n_steps, gamma, device="cpu",
-        pin_memory=False,
-    ):
-        for name, value in (("num_agents", num_agents), ("n_steps", n_steps)):
-            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
-        if (not isinstance(gamma, (int, float)) or isinstance(gamma, bool)
-                or not math.isfinite(gamma) or gamma < 0 or gamma > 1):
-            raise ValueError("gamma must be a finite number between zero and one")
-        self.num_agents = num_agents
-        self.observation_shape = tuple(observation_shape)
-        self.n_steps = n_steps
-        self.gamma = float(gamma)
-        self.device = torch.device(device)
-        self.pin_memory = bool(pin_memory and self.device.type == "cpu")
-        ring_shape = (num_agents, n_steps)
-        self._observations = self._empty((*ring_shape, *self.observation_shape), torch.float32)
-        self._actions = self._empty(ring_shape, torch.int64)
-        self._rewards = self._empty(ring_shape, torch.float32)
-        self._last_next_observations = self._empty(
-            (num_agents, *self.observation_shape), torch.float32,
-        )
-        self._counts = self._empty((num_agents,), torch.int64)
-        self._write_positions = self._empty((num_agents,), torch.int64)
-        self._counts.zero_()
-        self._write_positions.zero_()
-
-    def _empty(self, shape, dtype):
-        return torch.empty(
-            shape, dtype=dtype, device=self.device, pin_memory=self.pin_memory,
-        )
-
-    @property
-    def pending_count(self):
-        return int(self._counts.sum().item())
-
-    def clear(self):
-        self._counts.zero_()
-        self._write_positions.zero_()
-
-    def append(
-        self, agent_ids, observations, actions, rewards, next_observations,
-        terminals, truncations,
-    ):
-        agent_ids = torch.as_tensor(agent_ids, device=self.device, dtype=torch.long)
-        if agent_ids.numel() == 0:
-            return self._empty_result()
-        observations = torch.as_tensor(observations, device=self.device, dtype=torch.float32)
-        actions = torch.as_tensor(actions, device=self.device, dtype=torch.long)
-        rewards = torch.as_tensor(rewards, device=self.device, dtype=torch.float32)
-        next_observations = torch.as_tensor(
-            next_observations, device=self.device, dtype=torch.float32)
-        terminals = torch.as_tensor(terminals, device=self.device, dtype=torch.bool)
-        truncations = torch.as_tensor(truncations, device=self.device, dtype=torch.bool)
-        write_positions = self._write_positions[agent_ids]
-        self._observations[agent_ids, write_positions] = observations
-        self._actions[agent_ids, write_positions] = actions
-        self._rewards[agent_ids, write_positions] = rewards
-        self._last_next_observations[agent_ids] = next_observations
-        new_counts = self._counts[agent_ids] + 1
-        self._write_positions[agent_ids] = (write_positions + 1) % self.n_steps
-        self._counts[agent_ids] = new_counts
-
-        boundaries = terminals | truncations
-        emission_counts = torch.where(
-            boundaries, new_counts,
-            torch.where(new_counts == self.n_steps, new_counts, torch.zeros_like(new_counts)),
-        )
-        emitting = emission_counts > 0
-        emitted = self._emit_prefixes(
-            agent_ids[emitting], emission_counts[emitting],
-            self._write_positions[agent_ids[emitting]], next_observations[emitting],
-            terminals[emitting],
-            torch.where(
-                boundaries[emitting], torch.ones_like(emission_counts[emitting]),
-                emission_counts[emitting],
-            ),
-        )
-        self._counts[agent_ids] = torch.where(
-            boundaries, torch.zeros_like(new_counts),
-            torch.clamp(new_counts, max=self.n_steps - 1),
-        )
-        return emitted
-
-    def flush(self, agent_ids=None):
-        if agent_ids is None:
-            selected = torch.arange(self.num_agents, device=self.device)
-        else:
-            selected = torch.as_tensor(agent_ids, device=self.device, dtype=torch.long)
-        pending = self._counts[selected] > 0
-        selected = selected[pending]
-        if selected.numel() == 0:
-            return self._empty_result()
-        counts = self._counts[selected]
-        emitted = self._emit_prefixes(
-            selected, counts, self._write_positions[selected],
-            self._last_next_observations[selected],
-        )
-        self._counts[selected] = 0
-        return emitted
-
-    def _emit_prefixes(
-        self, agent_ids, counts, write_positions, successor_observations,
-        terminals=None, minimum_horizons=None,
-    ):
-        if agent_ids.numel() == 0:
-            return self._empty_result()
-        if terminals is None:
-            terminals = torch.zeros_like(counts, dtype=torch.bool)
-        if minimum_horizons is None:
-            minimum_horizons = torch.ones_like(counts)
-        observation_rows = []
-        action_rows = []
-        reward_rows = []
-        next_observation_rows = []
-        discount_rows = []
-        horizon_rows = []
-        accumulated_rewards = torch.zeros(
-            agent_ids.numel(), dtype=torch.float32, device=self.device,
-        )
-        for horizon in range(1, self.n_steps + 1):
-            available = counts >= horizon
-            if not bool(torch.any(available)):
-                break
-            available_ids = agent_ids[available]
-            start_positions = (write_positions[available] - horizon) % self.n_steps
-            accumulated_rewards[available] = (
-                self._rewards[available_ids, start_positions]
-                + self.gamma * accumulated_rewards[available]
-            )
-            ready = available & (minimum_horizons <= horizon)
-            if not bool(torch.any(ready)):
-                continue
-            ready_ids = agent_ids[ready]
-            start_positions = (write_positions[ready] - horizon) % self.n_steps
-            observation_rows.append(self._observations[ready_ids, start_positions])
-            action_rows.append(self._actions[ready_ids, start_positions])
-            reward_rows.append(accumulated_rewards[ready])
-            next_observation_rows.append(successor_observations[ready])
-            discounts = torch.full(
-                (ready_ids.numel(),), self.gamma ** horizon,
-                dtype=torch.float32, device=self.device,
-            )
-            discounts[terminals[ready]] = 0
-            discount_rows.append(discounts)
-            horizon_rows.append(torch.full(
-                (ready_ids.numel(),), horizon, dtype=torch.int64, device=self.device,
-            ))
-        return self._pack_result(
-            observation_rows, action_rows, reward_rows,
-            next_observation_rows, discount_rows, horizon_rows,
-        )
-
-    def _empty_result(self):
-        return (
-            (
-                self._empty((0, *self.observation_shape), torch.float32),
-                self._empty((0,), torch.int64), self._empty((0,), torch.float32),
-                self._empty((0, *self.observation_shape), torch.float32),
-                self._empty((0,), torch.float32),
-            ),
-            self._empty((0,), torch.int64),
-        )
-
-    def _pack_result(
-        self, observation_rows, action_rows, reward_rows,
-        next_observation_rows, discount_rows, horizon_rows,
-    ):
-        if not observation_rows:
-            return self._empty_result()
-        batches = tuple(torch.cat(rows) for rows in (
-            observation_rows, action_rows, reward_rows,
-            next_observation_rows, discount_rows, horizon_rows,
-        ))
-        if self.pin_memory:
-            pinned = []
-            for batch in batches:
-                destination = self._empty(tuple(batch.shape), batch.dtype)
-                destination.copy_(batch)
-                pinned.append(destination)
-            batches = tuple(pinned)
-        return batches[:5], batches[5]
-
-
-class SequenceReplay:
-    """FIFO replay with generation-checked per-agent links for multi-step targets."""
-
-    def __init__(
-        self, capacity, observation_shape, num_agents, device="cpu", pin_memory=False,
-        *, store_behavior_logprobs=False,
-    ):
-        for name, value in (("capacity", capacity), ("num_agents", num_agents)):
-            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
-        requested_device = torch.device(device)
-        self.transitions = TensorReplay(
-            capacity, observation_shape, requested_device,
-            pin_memory and requested_device.type == "cpu",
-        )
-        self.capacity = self.transitions.capacity
-        self.device = self.transitions.device
-        self.pin_memory = self.transitions.pin_memory
-        self.observation_shape = self.transitions.observation_shape
-        self.num_agents = num_agents
-        self.behavior_logprobs = (
-            torch.empty_like(self.transitions.rewards, pin_memory=self.pin_memory)
-            if store_behavior_logprobs else None
-        )
-        self._valid = torch.zeros(capacity, dtype=torch.bool)
-        self._generation = torch.zeros(capacity, dtype=torch.int64)
-        self._agent_ids = torch.full((capacity,), -1, dtype=torch.int64)
-        self._terminals = torch.zeros(capacity, dtype=torch.bool)
-        self._truncations = torch.zeros(capacity, dtype=torch.bool)
-        self._previous_indices = torch.full((capacity,), -1, dtype=torch.int64)
-        self._previous_generations = torch.full((capacity,), -1, dtype=torch.int64)
-        self._next_indices = torch.full((capacity,), -1, dtype=torch.int64)
-        self._next_generations = torch.full((capacity,), -1, dtype=torch.int64)
-        self._insertion_steps = torch.zeros(capacity, dtype=torch.int64)
-        self._tail_indices = torch.full((num_agents,), -1, dtype=torch.int64)
-        self._tail_generations = torch.full((num_agents,), -1, dtype=torch.int64)
-        self._next_slot = 0
-        self._insertion_clock = 0
-        self._overwrite_cuts_since_plan = 0
-        self._gap_cuts_since_plan = 0
-        self._stale_link_cuts_since_plan = 0
-        self.last_plan_metrics = {}
-        self.last_suffix_length_counts = torch.zeros(1, dtype=torch.int64)
-
-    def __len__(self):
-        return len(self.transitions)
-
-    def get_batch(self, indices):
-        return self.transitions.get_batch(indices)
-
-    def get_behavior_actions(self, indices):
-        indices = indices.to(self.device)
-        return self.transitions.actions[indices], self.behavior_logprobs[indices]
-
-    def get_sequence_metadata(self, indices):
-        indices = torch.as_tensor(indices, device="cpu", dtype=torch.int64)
-        if indices.numel() and bool(torch.any((indices < 0) | (indices >= self.capacity))):
-            raise ValueError("indices must be within replay capacity")
-        return {
-            "agent_ids": self._agent_ids[indices].clone(),
-            "terminals": self._terminals[indices].clone(),
-            "truncations": self._truncations[indices].clone(),
-            "generations": self._generation[indices].clone(),
-        }
-
-    def clear_links(self):
-        self._tail_indices.fill_(-1)
-        self._tail_generations.fill_(-1)
-
-    def reset_collection_metrics(self):
-        self._overwrite_cuts_since_plan = 0
-        self._gap_cuts_since_plan = 0
-        self._stale_link_cuts_since_plan = 0
-        for name in ("cut_overwrite_count", "cut_gap_count", "cut_stale_generation_count"):
-            if name in self.last_plan_metrics:
-                self.last_plan_metrics[name] = 0
-
-    def break_chains(self, agent_ids):
-        selected = torch.unique(self._agent_id_tensor(agent_ids))
-        if selected.numel() == 0:
-            return
-        tails = self._tail_indices[selected]
-        generations = self._tail_generations[selected]
-        has_tail = tails >= 0
-        safe = tails.clamp_min(0)
-        has_tail &= self._valid[safe]
-        has_tail &= self._generation[safe] == generations
-        has_tail &= ~self._terminals[safe] & ~self._truncations[safe]
-        self._gap_cuts_since_plan += int(has_tail.sum())
-        self._tail_indices[selected] = -1
-        self._tail_generations[selected] = -1
-
-    def add_sequence(
-        self, agent_ids, observations, actions, rewards, next_observations,
-        discounts, terminals, truncations, *, behavior_logprobs=None,
-    ):
-        agent_ids = self._agent_id_tensor(agent_ids)
-        batch_size = agent_ids.numel()
-        observations = torch.as_tensor(observations, device=self.device, dtype=torch.float32)
-        next_observations = torch.as_tensor(
-            next_observations, device=self.device, dtype=torch.float32,
-        )
-        actions = torch.as_tensor(actions, device=self.device, dtype=torch.int64)
-        rewards = torch.as_tensor(rewards, device=self.device, dtype=torch.float32)
-        discounts = torch.as_tensor(discounts, device=self.device, dtype=torch.float32)
-        terminals = torch.as_tensor(terminals, device="cpu", dtype=torch.bool)
-        truncations = torch.as_tensor(truncations, device="cpu", dtype=torch.bool)
-        if batch_size == 0:
-            return
-
-        terminal_values = terminals
-        truncation_values = truncations & ~terminal_values
-        discount_values = discounts.clone()
-        discount_values[terminal_values.to(self.device)] = 0
-        transition = observations, actions, rewards, next_observations, discount_values
-        fields = list(zip(self.transitions.fields, transition))
-        if self.behavior_logprobs is not None:
-            behavior_logprobs = torch.as_tensor(behavior_logprobs, device=self.device, dtype=torch.float32)
-            if behavior_logprobs.shape != (batch_size,):
-                raise ValueError("Retrace requires one behavior log-probability per action")
-            fields.append((self.behavior_logprobs, behavior_logprobs))
-
-        incoming = torch.arange(batch_size, dtype=torch.int64)
-        retained_start = max(0, batch_size - self.capacity)
-        retained_rows = incoming[retained_start:]
-        retained_count = retained_rows.numel()
-        start_slot = self._next_slot
-        retained_slots = (start_slot + retained_rows) % self.capacity
-        if batch_size >= self.capacity and len(self):
-            self._evict_slots(torch.nonzero(self._valid, as_tuple=False).flatten())
-        else:
-            self._evict_slots(retained_slots[self._valid[retained_slots]])
-
-        retained_agents = agent_ids[retained_rows]
-        previous = self._tail_indices[retained_agents].clone()
-        previous_generations = self._tail_generations[retained_agents].clone()
-        has_previous = previous >= 0
-        safe_previous = previous.clamp_min(0)
-        has_previous &= self._valid[safe_previous]
-        has_previous &= self._generation[safe_previous] == previous_generations
-        has_previous &= self._agent_ids[safe_previous] == retained_agents
-        has_previous &= ~self._terminals[safe_previous] & ~self._truncations[safe_previous]
-
-        generations = self._generation[retained_slots] + 1
-        destination = retained_slots.to(self.device)
-        source = retained_rows.to(self.device)
-        for storage, values in fields:
-            storage[destination] = values[source]
-        self._generation[retained_slots] = generations
-        self._valid[retained_slots] = True
-        self._agent_ids[retained_slots] = retained_agents
-        self._terminals[retained_slots] = terminal_values[retained_rows]
-        self._truncations[retained_slots] = truncation_values[retained_rows]
-        self._previous_indices[retained_slots] = torch.where(has_previous, previous, -1)
-        self._previous_generations[retained_slots] = torch.where(
-            has_previous, previous_generations, -1,
-        )
-        self._next_indices[retained_slots] = -1
-        self._next_generations[retained_slots] = -1
-        self._insertion_steps[retained_slots] = self._insertion_clock + retained_rows + 1
-        predecessor = previous[has_previous]
-        self._next_indices[predecessor] = retained_slots[has_previous]
-        self._next_generations[predecessor] = generations[has_previous]
-
-        ending = terminal_values[retained_rows] | truncation_values[retained_rows]
-        continuing_agents = retained_agents[~ending]
-        self._tail_indices[continuing_agents] = retained_slots[~ending]
-        self._tail_generations[continuing_agents] = generations[~ending]
-        self._tail_indices[retained_agents[ending]] = -1
-        self._tail_generations[retained_agents[ending]] = -1
-        self._insertion_clock += batch_size
-        self._next_slot = (start_slot + batch_size) % self.capacity
-        self.transitions._size = min(self.capacity, len(self) + retained_count)
-
-    def build_epoch_batches(self, horizon, logical_batch_size):
-        """Shuffle disjoint chain segments into logical batches and local offsets."""
-        for name, value in (("horizon", horizon), ("logical_batch_size", logical_batch_size)):
-            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
-        resident = torch.nonzero(self._valid, as_tuple=False).flatten()
-        row_count = resident.numel()
-        self.last_suffix_length_counts = torch.zeros(1, dtype=torch.int64)
-        if row_count == 0:
-            self.last_plan_metrics = self._empty_metrics()
-            return []
-
-        successors, predecessors, stale_count = self._resident_links(resident)
-        self._stale_link_cuts_since_plan += stale_count
-        ordered, roots, depths = self._ordered_chain_rows(resident, predecessors)
-        chain_start = torch.ones(row_count, dtype=torch.bool)
-        chain_start[1:] = roots[1:] != roots[:-1]
-        chain_ids = torch.cumsum(chain_start.to(torch.int64), 0) - 1
-        chain_starts = torch.nonzero(chain_start, as_tuple=False).flatten()
-        chain_lengths = torch.cat((chain_starts[1:], torch.tensor([row_count]))) - chain_starts
-        group_ids = chain_ids * (self.capacity + 1) + torch.div(
-            depths, horizon, rounding_mode="floor",
-        )
-        segment_start = torch.ones(row_count, dtype=torch.bool)
-        segment_start[1:] = group_ids[1:] != group_ids[:-1]
-        segment_starts = torch.nonzero(segment_start, as_tuple=False).flatten()
-        segment_ends = torch.cat((segment_starts[1:], torch.tensor([row_count])))
-        segment_lengths = segment_ends - segment_starts
-        at_horizon = (depths + 1).remainder(horizon) == 0
-        horizon_cuts = int(at_horizon.sum()) - int(
-            (at_horizon & (successors[ordered] < 0)).sum()
-        )
-
-        segment_count = segment_lengths.numel()
-        segment_order = torch.randperm(segment_count)
-        row_segment_ids = torch.cumsum(segment_start.to(torch.int64), 0) - 1
-        segment_ranks = torch.empty(segment_count, dtype=torch.int64)
-        segment_ranks[segment_order] = torch.arange(segment_count, dtype=torch.int64)
-        row_positions = torch.arange(row_count, dtype=torch.int64)
-        within_segment = row_positions - segment_starts[row_segment_ids]
-        maximum_segment_length = int(segment_lengths.max())
-        shuffle_keys = (
-            segment_ranks[row_segment_ids] * (maximum_segment_length + 1) + within_segment
-        )
-        shuffled_order = torch.argsort(shuffle_keys)
-        shuffled_indices = ordered[shuffled_order]
-        shuffled_ends = torch.cumsum(segment_lengths[segment_order], 0)
-        logical_boundaries = (
-            torch.arange(logical_batch_size, row_count, logical_batch_size, dtype=torch.int64)
-            if logical_batch_size < row_count else torch.zeros(0, dtype=torch.int64)
-        )
-        boundaries = torch.unique(torch.cat((
-            torch.tensor([0, row_count]), shuffled_ends, logical_boundaries,
-        )), sorted=True)
-        logical_cuts = int((~torch.isin(logical_boundaries, shuffled_ends)).sum())
-        plans = []
-        for start in range(0, row_count, logical_batch_size):
-            end = min(start + logical_batch_size, row_count)
-            indices = shuffled_indices[start:end].clone()
-            offsets = boundaries[(boundaries >= start) & (boundaries <= end)] - start
-            plans.append((indices, offsets.clone()))
-
-        suffix_lengths = self._suffix_lengths(boundaries, row_count)
-        self.last_suffix_length_counts = torch.bincount(
-            suffix_lengths, minlength=int(suffix_lengths.max()) + 1,
-        ).to(dtype=torch.int64, device="cpu")
-        ages = self._insertion_clock - self._insertion_steps[resident]
-        chain_lengths = chain_lengths.to(torch.float32)
-        suffix_lengths_float = suffix_lengths.to(torch.float32)
-        terminal_count = int(self._terminals[resident].sum())
-        truncation_count = int(self._truncations[resident].sum())
-        chain_end_count = int((successors[resident] < 0).sum())
-        self.last_plan_metrics = {
-            "row_count": int(row_count), "segment_count": int(segment_count),
-            "logical_batch_count": len(plans),
-            "sequence_length_mean": float(chain_lengths.mean()),
-            "sequence_length_median": float(torch.quantile(chain_lengths, 0.5)),
-            "sequence_length_p90": float(torch.quantile(chain_lengths, 0.9)),
-            "sequence_length_max": int(chain_lengths.max()),
-            "segment_length_mean": float(segment_lengths.float().mean()),
-            "segment_length_max": int(segment_lengths.max()),
-            "target_suffix_length_mean": float(suffix_lengths_float.mean()),
-            "target_suffix_length_median": float(torch.quantile(suffix_lengths_float, 0.5)),
-            "target_suffix_length_p90": float(torch.quantile(suffix_lengths_float, 0.9)),
-            "target_suffix_length_max": int(suffix_lengths.max()),
-            "target_suffix_fraction_ge_32": float((suffix_lengths >= 32).float().mean()),
-            "target_suffix_fraction_ge_64": float((suffix_lengths >= 64).float().mean()),
-            "target_suffix_fraction_ge_128": float((suffix_lengths >= 128).float().mean()),
-            "cut_terminal_count": terminal_count,
-            "cut_truncation_count": truncation_count,
-            "cut_unlinked_chain_end_count": chain_end_count - terminal_count - truncation_count,
-            "cut_overwrite_count": int(self._overwrite_cuts_since_plan),
-            "cut_gap_count": int(self._gap_cuts_since_plan),
-            "cut_stale_generation_count": int(self._stale_link_cuts_since_plan),
-            "cut_horizon_count": horizon_cuts, "cut_logical_batch_count": logical_cuts,
-            "replay_age_mean": float(ages.float().mean()),
-            "replay_age_median": float(torch.quantile(ages.float(), 0.5)),
-            "replay_age_p90": float(torch.quantile(ages.float(), 0.9)),
-            "replay_age_max": int(ages.max()),
-        }
-        return plans
-
-    def _evict_slots(self, slots):
-        active = slots
-        if active.numel() == 0:
-            return
-        old_generations = self._generation[active]
-        previous = self._previous_indices[active]
-        following = self._next_indices[active]
-        prev_generation = self._previous_generations[active]
-        next_generation = self._next_generations[active]
-        previous = previous[(previous >= 0) & (self._generation[previous] == prev_generation)]
-        following = following[(following >= 0) & (self._generation[following] == next_generation)]
-        # Count each broken edge once when both of its endpoints are evicted together.
-        outside = (~torch.isin(previous, active)).sum()
-        self._overwrite_cuts_since_plan += int(outside) + following.numel()
-        self._next_indices[previous] = -1
-        self._next_generations[previous] = -1
-        self._previous_indices[following] = -1
-        self._previous_generations[following] = -1
-
-        agents = self._agent_ids[active]
-        stale_tail = (self._tail_indices[agents] == active) & (
-            self._tail_generations[agents] == old_generations
-        )
-        if bool(stale_tail.any()):
-            self._tail_indices[agents[stale_tail]] = -1
-            self._tail_generations[agents[stale_tail]] = -1
-        self._previous_indices[active] = -1
-        self._previous_generations[active] = -1
-        self._next_indices[active] = -1
-        self._next_generations[active] = -1
-        self._valid[active] = False
-
-    def _resident_links(self, resident):
-        successors = torch.full((self.capacity,), -1, dtype=torch.int64)
-        predecessors = torch.full_like(successors, -1)
-        stale_count = 0
-        for forward, indices, generations in (
-            (True, self._next_indices, self._next_generations),
-            (False, self._previous_indices, self._previous_generations),
-        ):
-            links = indices[resident]
-            present = links >= 0
-            current = present & (self._generation[links] == generations[resident])
-            stale = resident[present & ~current]
-            stale_count += stale.numel()
-            indices[stale] = -1
-            generations[stale] = -1
-            if forward:
-                successors[resident[current]] = links[current]
-                predecessors[links[current]] = resident[current]
-        return successors, predecessors, stale_count
-
-    def _ordered_chain_rows(self, resident_indices, predecessors):
-        ancestor = predecessors.clone()
-        roots = torch.arange(self.capacity, dtype=torch.int64)
-        depths = torch.zeros(self.capacity, dtype=torch.int64)
-        depths[resident_indices] = (predecessors[resident_indices] >= 0).to(torch.int64)
-        for _ in range(max(1, math.ceil(math.log2(self.capacity + 1)))):
-            active = ancestor >= 0
-            safe = ancestor.clamp_min(0)
-            depths += torch.where(active, depths[safe], torch.zeros_like(depths))
-            roots = torch.where(active, roots[safe], roots)
-            ancestor = torch.where(active, ancestor[safe], -1)
-        roots = roots[resident_indices]
-        depths = depths[resident_indices]
-        order = torch.argsort(roots * self.capacity + depths)
-        ordered = resident_indices[order]
-        roots = roots[order]
-        depths = depths[order]
-        return ordered, roots, depths
-
-    @staticmethod
-    def _suffix_lengths(boundaries, row_count):
-        positions = torch.arange(row_count, dtype=torch.int64)
-        ends = boundaries[1:]
-        segment_ids = torch.searchsorted(ends, positions, right=True)
-        return ends[segment_ids] - positions
-
-    def _empty_metrics(self):
-        metrics = {
-            "row_count": 0, "segment_count": 0, "logical_batch_count": 0,
-            "sequence_length_mean": 0.0, "sequence_length_median": 0.0,
-            "sequence_length_p90": 0.0, "sequence_length_max": 0,
-            "segment_length_mean": 0.0, "segment_length_max": 0,
-            "target_suffix_length_mean": 0.0, "target_suffix_length_median": 0.0,
-            "target_suffix_length_p90": 0.0, "target_suffix_length_max": 0,
-            "target_suffix_fraction_ge_32": 0.0, "target_suffix_fraction_ge_64": 0.0,
-            "target_suffix_fraction_ge_128": 0.0, "cut_terminal_count": 0,
-            "cut_truncation_count": 0, "cut_unlinked_chain_end_count": 0,
-            "cut_horizon_count": 0, "cut_logical_batch_count": 0,
-            "replay_age_mean": 0.0, "replay_age_median": 0.0,
-            "replay_age_p90": 0.0, "replay_age_max": 0,
-        }
-        metrics.update(
-            cut_overwrite_count=int(self._overwrite_cuts_since_plan),
-            cut_gap_count=int(self._gap_cuts_since_plan),
-            cut_stale_generation_count=int(self._stale_link_cuts_since_plan),
-        )
-        return metrics
-
-    @staticmethod
-    def _agent_id_tensor(values):
-        return torch.as_tensor(values, device="cpu", dtype=torch.int64)
-
-
-def _rows_by_suffix_depth(segment_offsets, device):
-    """Visit packed segments from their last row back to their first."""
-    offsets = torch.as_tensor(segment_offsets, device="cpu", dtype=torch.int64)
-    starts = offsets[:-1]
-    lengths = offsets[1:] - starts
-    maximum_length = int(lengths.max())
-    row_groups = []
-    group_offsets = [0]
-    for depth in range(1, maximum_length + 1):
-        active = lengths >= depth
-        row_groups.append(starts[active] + lengths[active] - depth)
-        group_offsets.append(group_offsets[-1] + int(active.sum()))
-    grouped_rows = torch.cat(row_groups).to(device=device)
-    for depth in range(1, maximum_length + 1):
-        yield grouped_rows[group_offsets[depth - 1]:group_offsets[depth]]
-
-
-@torch.no_grad()
-def compute_pql_targets(rewards, discounts, next_values, segment_offsets, trace_lambda):
-    """Scan backward by suffix depth across all segments in the logical batch."""
-    rewards = torch.as_tensor(rewards, dtype=torch.float32)
-    device = rewards.device
-    discounts = torch.as_tensor(discounts, device=device, dtype=torch.float32)
-    next_values = torch.as_tensor(next_values, device=device, dtype=torch.float32)
-    targets = torch.empty_like(rewards)
-    if rewards.numel() == 0:
-        return targets.detach()
-    for depth, rows in enumerate(_rows_by_suffix_depth(segment_offsets, device), start=1):
-        if depth == 1:
-            targets[rows] = rewards[rows] + discounts[rows] * next_values[rows]
-        else:
-            targets[rows] = rewards[rows] + discounts[rows] * (
-                (1.0 - trace_lambda) * next_values[rows]
-                + trace_lambda * targets[rows + 1]
-            )
-    return targets.detach()
-
-
-@torch.no_grad()
-def compute_retrace_targets(one_step_targets, discounts, trace_coefficients, recorded_q,
-                           segment_offsets):
-    """Each successor contributes its own clipped correction to the preceding row."""
-    targets = one_step_targets.detach().clone()
-    if targets.numel() == 0:
-        return targets
-    groups = _rows_by_suffix_depth(segment_offsets, targets.device)
-    for rows in itertools.islice(groups, 1, None):
-        successors = rows + 1
-        correction = trace_coefficients[successors] * (targets[successors] - recorded_q[successors])
-        targets[rows] += discounts[rows] * correction
-    return targets
 
 
 NEAR_DETERMINISTIC_PROBABILITY = 0.99
@@ -1558,15 +857,13 @@ class _ExperienceFilter:
 
     def select(self, scores):
         scores = scores.detach().to(self.device, dtype=torch.float32).reshape(-1)
-        if scores.numel() == 0:
-            raise ValueError("Experience filtering requires a nonempty candidate batch")
         finite = (torch.isfinite(scores) & (scores >= 0)).all().to(torch.int32)
         if self.distributed:
             dist.all_reduce(finite, op=dist.ReduceOp.MIN)
         if not finite.item():
             raise FloatingPointError("SAC TD-error scores must be finite and nonnegative")
 
-        current_max = scores.max()
+        current_max = scores.max() if scores.numel() else scores.new_zeros(())
         if self.distributed:
             dist.all_reduce(current_max, op=dist.ReduceOp.MAX)
         beta = self.config["ewma_beta"]
@@ -1737,21 +1034,18 @@ class _ExperienceFilter:
 
 
 class PuffeSAC:
-    """Discrete SAC over a fixed replay capacity.
+    """Discrete SAC over three FIFO groups of fixed agent-slot rows."""
 
-    Receive masks qualify the preceding action. Truncations bootstrap from
-    their pre-reset observations. agent_steps counts all received rows globally.
-    """
-
-    def __init__(
-        self, config, vecenv=None, policy=None, critic=None, replay=None,
-        logger=None, *, reset_env=True,
-    ):
-        if vecenv is None or policy is None or critic is None or replay is None:
-            raise NotImplementedError(
-                "Supply vecenv, policy, critic and replay to PuffeSAC, "
-                "or use train(...) to construct Drive components from configuration."
-            )
+    def __init__(self, config, vecenvs, policy, critic, logger=None, *, reset_env=True):
+        self.vecenvs = vecenvs
+        if len(vecenvs) != ROLLOUT_GROUPS or any(
+            group.num_agents != vecenvs[0].num_agents or group.agents_per_batch != group.num_agents
+            for group in vecenvs
+        ):
+            raise ValueError("Supply three equal vector groups, each returning all its slots per receive")
+        vecenv = vecenvs[0]
+        self.group_rows = vecenv.num_agents
+        self.total_agents = ROLLOUT_GROUPS * self.group_rows
         if config is None:
             raise ValueError("Supply a SAC training config dictionary")
         if not isinstance(config.get("log_collapse_diagnostics", False), bool):
@@ -1765,14 +1059,8 @@ class PuffeSAC:
             _validate_filter_forward(critic, "critic")
             if config["experience_filter"]["apply_to"] == "actor_critic":
                 _validate_filter_forward(policy, "actor")
-        config = resolve_sac_batch_sizes(config, vecenv)
-        _validate_return_estimator(config, replay)
-        if config["return_estimator"] in SEQUENCE_ESTIMATORS:
-            if (replay.capacity != config["batch_size"] or replay.num_agents != vecenv.num_agents
-                    or replay.observation_shape != tuple(vecenv.single_observation_space.shape)):
-                raise ValueError(
-                    "Sequence replay capacity, observation shape and agent count must match configuration"
-                )
+        config = resolve_sac_batch_sizes(config, self.total_agents)
+        _validate_return_estimator(config)
         if "data_dir" not in config or not config["data_dir"]:
             raise ValueError("SAC requires an explicit data_dir")
         supported_config = DEFAULT_CONFIG.keys() | {"action_count", "data_dir"}
@@ -1784,6 +1072,13 @@ class PuffeSAC:
             if (not isinstance(config[key], int) or isinstance(config[key], bool)
                     or config[key] <= 0):
                 raise ValueError(f"{key} must be a positive integer")
+        schedule_timesteps = config["lr_schedule_timesteps"]
+        if schedule_timesteps is None:
+            schedule_timesteps = config["total_timesteps"]
+        elif type(schedule_timesteps) is not int or schedule_timesteps <= 0:
+            raise ValueError("lr_schedule_timesteps must be a positive integer or None")
+        if not isinstance(config["normalize_actor_q"], bool):
+            raise ValueError("normalize_actor_q must be a boolean")
         checkpoint_interval = config["checkpoint_interval"]
         if checkpoint_interval is not None and (
                 not isinstance(checkpoint_interval, int) or isinstance(checkpoint_interval, bool)
@@ -1827,7 +1122,7 @@ class PuffeSAC:
                 or required_count <= 0):
             raise ValueError("target_entropy_required_count must be a positive integer or None")
         for key in ("learning_rate", "critic_learning_rate", "alpha_learning_rate",
-                    "initial_alpha", "replay_update_ratio", "tau", "adam_eps"):
+                    "initial_alpha", "tau", "adam_eps"):
             if not math.isfinite(config[key]) or config[key] <= 0:
                 raise ValueError(f"{key} must be finite and positive")
         if config["optimizer"] not in {"adam", "adamw", "muon"}:
@@ -1848,8 +1143,6 @@ class PuffeSAC:
             raise ValueError("gamma must be finite and in [0, 1]")
         if config["tau"] > 1:
             raise ValueError("Require tau <= 1")
-        if config["replay_update_ratio"] > 1:
-            raise ValueError("Require replay_update_ratio <= 1")
         if config["target_entropy"] is None:
             config["target_entropy"] = DEFAULT_ENTROPY_FRACTION * math.log(config["action_count"])
         if (not _is_finite_real(config["target_entropy"])
@@ -1858,7 +1151,7 @@ class PuffeSAC:
         resolved_target_entropy_count = required_count
         if resolved_target_entropy_count is None:
             resolved_target_entropy_count = config["update_epochs"] * math.ceil(
-                config["batch_size"] / config["minibatch_size"]
+                self.total_agents * (config["bptt_horizon"] - 1) / config["minibatch_size"]
             )
         target_entropy_controller = None
         if config["target_entropy_schedule"] == "adaptive":
@@ -1896,23 +1189,12 @@ class PuffeSAC:
         self.config = config
         self.target_entropy_controller = target_entropy_controller
         self.device = torch.device(ppo.torch_device(config["device"]))
-        if config["experience_filter"] is None:
-            self.experience_filter = None
-        else:
-            self.experience_filter = _ExperienceFilter(config["experience_filter"], self.device)
-            self._filtered_critic_metric_sums = torch.zeros(
-                5, device=self.device, dtype=torch.float64,
-            )
-            self._filtered_actor_metric_sums = torch.zeros(
-                5, device=self.device, dtype=torch.float64,
-            )
-        self.vecenv = vecenv
+        self.experience_filter = (_ExperienceFilter(config["experience_filter"], self.device)
+            if config["experience_filter"] else None)
         self.batch_size = config["batch_size"]
-        self.refresh_count = math.ceil(self.batch_size * config["replay_update_ratio"])
-        if len(replay) > self.batch_size:
-            raise ValueError("Initial replay length must not exceed batch_size capacity")
-        if config["n_steps"] > 1 and len(replay):
-            raise ValueError("n_steps > 1 requires an empty initial replay")
+        self.horizon = config["bptt_horizon"]
+        self.next_group = 0
+        self.group_lengths = [0] * ROLLOUT_GROUPS
         self.env_continuous = isinstance(vecenv.single_action_space, spaces.Box)
         if self.env_continuous:
             if getattr(policy, "is_continuous", None) is not False or not callable(
@@ -1942,13 +1224,12 @@ class PuffeSAC:
                 device_type=self.device.type, dtype=torch.bfloat16,
             )
 
-        self.total_agents = vecenv.num_agents
         self.minibatch_size = config["minibatch_size"]
         self.max_minibatch_size = config["max_minibatch_size"]
         if self.distributed:
             schedule = torch.tensor(
-                [self.batch_size, self.minibatch_size, self.max_minibatch_size,
-                 config["update_epochs"]],
+                [self.group_rows, self.horizon, self.minibatch_size, self.max_minibatch_size,
+                 config["update_epochs"], config["total_timesteps"], schedule_timesteps],
                 device=self.device, dtype=torch.int64,
             )
             minimum = schedule.clone()
@@ -1957,34 +1238,19 @@ class PuffeSAC:
             dist.all_reduce(maximum, op=dist.ReduceOp.MAX)
             if not torch.equal(minimum, maximum):
                 raise RuntimeError("SAC logical-update schedule differs across ranks")
-        self.observations = torch.zeros(
-            self.total_agents, *vecenv.single_observation_space.shape,
-            device=self.device, dtype=torch.float32,
-        )
-        self.actions = torch.zeros(self.total_agents, device=self.device, dtype=torch.int64)
-        self.pending_behavior_logprobs = None
-        if config["return_estimator"] == "retrace":
-            self.pending_behavior_logprobs = torch.empty_like(self.actions, dtype=torch.float32)
-            self.retrace_coefficient_sum = torch.zeros((), device=self.device, dtype=torch.float64)
-            self.retrace_edge_count = 0
-        self.pending = torch.zeros(self.total_agents, device=self.device, dtype=torch.bool)
-        self.replay = replay
-        self.replay_eviction_order = None
-        self.replay_eviction_cursor = 0
-        self.n_step_accumulator = None
-        if config["n_steps"] > 1:
-            self.n_step_accumulator = NStepAccumulator(
-                self.total_agents,
-                vecenv.single_observation_space.shape,
-                config["n_steps"],
-                config["gamma"],
-                device=replay.device,
-                pin_memory=getattr(replay, "pin_memory", False),
-            )
-        self.nstep_logged_horizon_sum = 0
-        self.nstep_logged_insert_count = 0
-        self.nstep_logged_quota_discarded = 0
-        self.nstep_logged_pending_starts = 0
+        shape = (self.total_agents, self.horizon)
+        storage = dict(device="cpu" if config["cpu_offload"] else self.device,
+            pin_memory=config["cpu_offload"] and self.device.type == "cuda")
+        self.observations = torch.empty((*shape, *vecenv.single_observation_space.shape),
+            dtype=torch.float32, **storage)
+        self.actions = torch.empty(shape, dtype=torch.long, **storage)
+        self.logprobs = torch.empty(shape, dtype=torch.float32, **storage)
+        self.rewards = torch.empty_like(self.logprobs)
+        self.terminals = torch.empty(shape, dtype=torch.bool, **storage)
+        self.truncations = torch.empty_like(self.terminals)
+        self.masks = torch.empty_like(self.terminals)
+        self.retrace_coefficient_sum = torch.zeros((), device=self.device)
+        self.retrace_edge_count = torch.zeros((), device=self.device, dtype=torch.long)
 
         self.uncompiled_policy = policy.to(self.device, dtype=torch.float32)
         self.model_size = sum(
@@ -2037,9 +1303,8 @@ class PuffeSAC:
             self.uncompiled_critic.parameters(), config["critic_learning_rate"]
         )
         self.alpha_optimizer = torch.optim.Adam([self.log_alpha], lr=config["alpha_learning_rate"])
-        scheduler_steps = max(1, math.ceil(
-            config["total_timesteps"] / (self.world_size * self.refresh_count)
-        ))
+        group_steps = self.world_size * self.group_rows * self.horizon
+        scheduler_steps = max(1, math.ceil(schedule_timesteps / group_steps) - ROLLOUT_GROUPS + 1)
         self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             self.optimizer, T_max=scheduler_steps,
         )
@@ -2074,7 +1339,9 @@ class PuffeSAC:
         self.utilization = ppo.Utilization()
         try:
             if reset_env:
-                vecenv.async_reset(reset_seed)
+                for idx, group in enumerate(vecenvs):
+                    seed = int(np.random.SeedSequence([reset_seed, idx]).generate_state(1)[0])
+                    group.async_reset(seed)
             self.print_dashboard(clear=True)
         except BaseException:
             self.utilization.stop()
@@ -2117,14 +1384,14 @@ class PuffeSAC:
 
     def load_training_state(self, path, same_run=False):
         """Restore learner state into a fresh environment and empty replay."""
-        if (len(self.replay) or self.global_step or self.epoch or self.valid_inserts
+        if (any(self.group_lengths) or self.global_step or self.epoch or self.valid_inserts
                 or self.learner_updates or self.sampled_transitions):
             raise ValueError("Restore requires a fresh trainer and empty replay")
         state = torch.load(path, map_location=self.device, weights_only=False)
-        if (state.get("state_version") != STATE_VERSION or state.get("algorithm") != "sac"
+        if (state.get("state_version") not in (5, STATE_VERSION) or state.get("algorithm") != "sac"
                 or state.get("scope") != "learner_only"):
             raise ValueError(
-                "Unsupported SAC checkpoint format; expected learner-only SAC state version 5"
+                "Unsupported SAC checkpoint format; expected learner-only SAC state version 5 or 6"
             )
         target_entropy_controller = self.target_entropy_controller
         controller_state = state.get("target_entropy_controller_state_dict")
@@ -2157,6 +1424,11 @@ class PuffeSAC:
         }
         saved_config = {**DEFAULT_CONFIG, **state["config"]}
         saved_config.pop("learning_starts", None)
+        if state["state_version"] == 5:
+            # Old checkpoints contain learner state only. The new rollout starts empty.
+            for key in ("batch_size", "n_steps", "pql_horizon", "retrace_horizon",
+                        "replay_update_ratio", "bptt_horizon"):
+                saved_config.pop(key, None)
         if same_run and saved_config["run_name"] != self.config["run_name"]:
             raise ValueError(
                 "Auto-discovered SAC checkpoint run_name does not match the target run_name"
@@ -2216,14 +1488,6 @@ class PuffeSAC:
         self.agent_steps = state.get("agent_steps", state["global_step"])
         local_step, remainder = divmod(self.agent_steps, self.world_size)
         self.global_step = local_step + int(self.rank < remainder)
-        self.pending.zero_()
-        self.observations.zero_()
-        self.actions.zero_()
-        n_step_accumulator = self.n_step_accumulator
-        if n_step_accumulator is not None:
-            n_step_accumulator.clear()
-        if self.config["return_estimator"] in SEQUENCE_ESTIMATORS:
-            self.replay.clear_links()
         self.stats = defaultdict(list)
         self.last_stats = defaultdict(list)
         self.last_stats_epoch = None
@@ -2267,318 +1531,57 @@ class PuffeSAC:
     def alpha(self):
         return self.log_alpha.exp().detach()
 
-    def _consume_final_observation_infos(self, infos, env_ids, required_rows):
-        final_id_batches = []
-        final_observation_batches = []
-        metric_infos = []
-        for info in infos:
-            if not isinstance(info, dict) or FINAL_OBSERVATIONS_INFO_KEY not in info:
-                metric_infos.append(info)
-                continue
-
-            payload = info[FINAL_OBSERVATIONS_INFO_KEY]
-            final_id_batches.append(payload["env_ids"])
-            final_observation_batches.append(payload["observations"])
-            if len(info) > 1:
-                metric_infos.append({key: value for key, value in info.items()
-                                     if key != FINAL_OBSERVATIONS_INFO_KEY})
-
-        if not final_id_batches:
-            final_agent_ids = np.empty(0, dtype=np.int64)
-            final_observations = None
-        else:
-            final_agent_ids = np.concatenate(final_id_batches)
-            final_observations = np.concatenate(final_observation_batches)
-            final_order = np.argsort(final_agent_ids)
-            final_agent_ids = final_agent_ids[final_order]
-            final_observations = final_observations[final_order]
-
-        if required_rows:
-            agent_ids = env_ids.detach().cpu().numpy()
-            required_agent_ids = agent_ids[required_rows]
-            final_positions = np.searchsorted(final_agent_ids, required_agent_ids)
-            present = final_positions < final_agent_ids.size
-            present_rows = np.flatnonzero(present)
-            present[present_rows] = (
-                final_agent_ids[final_positions[present_rows]]
-                == required_agent_ids[present_rows]
-            )
-            if not present.all():
-                missing_agent_ids = required_agent_ids[~present].tolist()
-                raise ValueError(
-                    "Missing pre-reset final observations for truncated transitions; "
-                    f"agent IDs: {missing_agent_ids[:8]}"
-                )
-        return final_agent_ids, final_observations, metric_infos
-
-    @torch.no_grad()
-    def observe_transition(
-        self, observations, rewards, terminals, truncations, infos, env_ids, masks,
-    ):
-        """Assemble completed pending transitions without changing pending actions."""
-        observations = torch.as_tensor(observations, device=self.device, dtype=torch.float32)
-        rewards = torch.as_tensor(rewards, device=self.device, dtype=torch.float32)
-        terminals = torch.as_tensor(terminals, device=self.device, dtype=torch.bool)
-        truncations = torch.as_tensor(truncations, device=self.device, dtype=torch.bool)
-        env_ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
-        masks = torch.as_tensor(masks, device=self.device, dtype=torch.bool)
-
-        completed = self.pending[env_ids] & masks
-        unsupported_truncations = completed & truncations & ~terminals
-        required_final_rows = torch.nonzero(unsupported_truncations, as_tuple=False).squeeze(-1)
-        final_agent_ids, final_observations, metric_infos = self._consume_final_observation_infos(
-            infos, env_ids, required_final_rows.detach().cpu().tolist()
-        )
-        completed_rows = torch.nonzero(completed, as_tuple=False).squeeze(-1)
-        transition_ids = env_ids[completed_rows]
-        terminal_transitions = terminals[completed_rows]
-        next_observations = observations[completed_rows]
-        truncated_transitions = truncations[completed_rows] & ~terminal_transitions
-        if truncated_transitions.any():
-            truncated_agent_ids = transition_ids[truncated_transitions].detach().cpu().numpy()
-            final_positions = np.searchsorted(final_agent_ids, truncated_agent_ids)
-            final_batch = final_observations[final_positions]
-            next_observations[truncated_transitions] = torch.as_tensor(
-                final_batch, device=self.device, dtype=torch.float32
-            )
-        # Terminal rows need no successor; use a finite, already-owned state.
-        next_observations[terminal_transitions] = self.observations[
-            transition_ids[terminal_transitions]
-        ]
-        discounts = self.config["gamma"] * (~terminal_transitions).to(torch.float32)
-        transitions = (
-            self.observations[transition_ids],
-            self.actions[transition_ids],
-            rewards[completed_rows],
-            next_observations,
-            discounts,
-        )
-        return transitions, metric_infos
-
-    @torch.no_grad()
-    def record_actions(self, observations, actions, env_ids, behavior_logprobs=None):
-        """Copy the observations and actions sent for stable agent-slot IDs."""
-        observations = torch.as_tensor(observations, device=self.device, dtype=torch.float32)
-        actions = torch.as_tensor(actions, device=self.device, dtype=torch.long).reshape(-1)
-        env_ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
-        self.observations[env_ids] = observations
-        self.actions[env_ids] = actions
-        if self.pending_behavior_logprobs is not None:
-            self.pending_behavior_logprobs[env_ids] = behavior_logprobs
-        self.pending[env_ids] = True
-
     @torch.no_grad()
     def evaluate(self):
-        """Collect policy transitions and replace replay rows for one epoch."""
-        estimator = self.config["return_estimator"]
-        sequence_enabled = estimator in SEQUENCE_ESTIMATORS
-        n_step_accumulator = self.n_step_accumulator
-        if self.device.type == "cuda":
-            torch.compiler.cudagraph_mark_step_begin()
-        profile = self.profile
-        epoch = self.epoch
-        profile("eval", epoch)
-        profile("eval_misc", epoch, nest=True)
-        replay_size = len(self.replay)
-        refresh_indices = None
-        if replay_size < self.batch_size:
-            insert_target = self.batch_size - replay_size
-        else:
-            insert_target = self.refresh_count
-            if not sequence_enabled and self.replay_eviction_order is None:
-                self.replay_eviction_order = torch.randperm(replay_size, device="cpu")
-            if not sequence_enabled:
-                refresh_positions = (
-                    torch.arange(insert_target, device="cpu") + self.replay_eviction_cursor
-                ) % replay_size
-                refresh_indices = self.replay_eviction_order[refresh_positions]
-        received_budget = max(
-            0, math.ceil((self.config["total_timesteps"] - self.agent_steps) / self.world_size)
-        )
-        received_count_total = 0
-        valid_inserts = 0
-        inserted_horizon_sum = 0
-        inserted_horizon_count = 0
-        quota_discarded = 0
-        for _ in range(received_budget):
-            profile("env", epoch)
-            observations, rewards, terminals, truncations, infos, env_ids, masks = (
-                self.vecenv.recv()
-            )
-            profile("eval_misc", epoch)
-            observations = torch.as_tensor(observations, device=self.device, dtype=torch.float32)
-            rewards = torch.as_tensor(rewards, device=self.device, dtype=torch.float32)
-            terminals = torch.as_tensor(terminals, device=self.device, dtype=torch.bool)
-            truncations = torch.as_tensor(truncations, device=self.device, dtype=torch.bool)
-            env_ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
-            masks = torch.as_tensor(masks, device=self.device, dtype=torch.bool)
-            received_count = env_ids.numel()
-            received_count_total += received_count
-            self.global_step += received_count
-
-            transitions, infos = self.observe_transition(
-                observations, rewards, terminals, truncations, infos, env_ids, masks,
-            )
-            if sequence_enabled:
-                completed = self.pending[env_ids] & masks
-                self.replay.break_chains(env_ids[~completed])
-                transition_ids = env_ids[completed]
-                transition_terminals = terminals[completed]
-                transition_truncations = truncations[completed]
-            effective_horizons = None
-            if n_step_accumulator is not None:
-                completed = self.pending[env_ids] & masks
-                completed_rows = torch.nonzero(completed, as_tuple=False).squeeze(-1)
-                transition_ids = env_ids[completed_rows]
-                invalid_ids = env_ids[~completed]
-                flushed_transitions, flushed_horizons = n_step_accumulator.flush(invalid_ids)
-                appended_transitions, appended_horizons = n_step_accumulator.append(
-                    transition_ids,
-                    transitions[0],
-                    transitions[1],
-                    transitions[2],
-                    transitions[3],
-                    terminals[completed_rows],
-                    truncations[completed_rows],
-                )
-                transitions = tuple(
-                    torch.cat((flushed, appended), dim=0)
-                    for flushed, appended in zip(flushed_transitions, appended_transitions)
-                )
-                effective_horizons = torch.cat((flushed_horizons, appended_horizons), dim=0)
-            quota_discarded += transitions[0].shape[0]
-            self.stats["obs/max"].append(observations.max().item())
-            self.stats["obs/min"].append(observations.min().item())
-            self.stats["obs/mean"].append(observations.mean().item())
-
-            profile("eval_forward", epoch)
-            with self.amp_context:
-                logits = self.policy(observations)
-            actions, behavior_logprobs, _, continuous_actions = pytorch.sample_logits(
-                logits.float(), env_continuous=self.env_continuous, policy=self.uncompiled_policy
-            )
-
-            transition_count = transitions[0].shape[0]
-            remaining_quota = insert_target - valid_inserts
-            selected_rows = None
-            if transition_count > remaining_quota:
-                selected_rows = torch.randperm(
-                    transition_count, device=transitions[0].device
-                )[:remaining_quota]
-                transitions = tuple(transition[selected_rows] for transition in transitions)
-                if sequence_enabled:
-                    retained = torch.zeros(
-                        transition_count, dtype=torch.bool, device=transition_ids.device,
-                    )
-                    retained[selected_rows] = True
-                    self.replay.break_chains(transition_ids[~retained])
-                    transition_ids = transition_ids[selected_rows]
-                    transition_terminals = transition_terminals[selected_rows]
-                    transition_truncations = transition_truncations[selected_rows]
-                if effective_horizons is not None:
-                    effective_horizons = effective_horizons[selected_rows]
-            transition_count = transitions[0].shape[0]
-            if transition_count:
-                profile("eval_copy", epoch)
-                if sequence_enabled:
-                    self.replay.add_sequence(
-                        transition_ids, *transitions, transition_terminals, transition_truncations,
-                        behavior_logprobs=(self.pending_behavior_logprobs[transition_ids]
-                            if estimator == "retrace" else None),
-                    )
-                elif replay_size < self.batch_size:
-                    self.replay.add(*transitions)
-                else:
-                    replace_indices = refresh_indices[
-                        valid_inserts:valid_inserts + transition_count
-                    ]
-                    self.replay.replace(replace_indices, *transitions)
-                    self.replay_eviction_cursor = (
-                        self.replay_eviction_cursor + transition_count
-                    ) % replay_size
-                valid_inserts += transition_count
-                if effective_horizons is None:
-                    inserted_horizon_sum += transition_count
-                else:
-                    inserted_horizon_sum += int(effective_horizons.sum().item())
-                inserted_horizon_count += transition_count
-                quota_discarded -= transition_count
-
-            profile("eval_misc", epoch)
-            for info in infos:
-                for key, value in pufferlib.unroll_nested_dict(info):
-                    if isinstance(value, np.ndarray):
-                        value = value.tolist()
-                    if isinstance(value, (list, tuple)):
-                        self.stats[key].extend(value)
-                    else:
-                        self.stats[key].append(value)
-
-            # Copy before send can overwrite shared observations. Keep the final pending send.
-            profile("eval_copy", epoch)
-            self.record_actions(observations, actions, env_ids, behavior_logprobs)
-            profile("env", epoch)
-            if self.env_continuous:
-                self.vecenv.send(continuous_actions.detach().cpu().numpy())
-            else:
-                self.vecenv.send(actions.detach().cpu().numpy())
-            if valid_inserts >= insert_target or received_count_total >= received_budget:
+        """Fill all groups once, then replace one complete wrapper group per cycle."""
+        self.profile("eval", self.epoch)
+        self.profile("eval_misc", self.epoch, nest=True)
+        remaining = self.config["total_timesteps"] - self.agent_steps
+        receives_left = math.ceil(remaining / (self.group_rows * self.world_size))
+        groups = range(ROLLOUT_GROUPS) if not any(self.group_lengths) else (self.next_group,)
+        received = valid = 0
+        for group_idx in groups:
+            width = min(self.horizon, receives_left)
+            if width <= 0:
                 break
-
-        local_valid_inserts = valid_inserts
-        if self.distributed:
-            deltas = torch.tensor(
-                [received_count_total, valid_inserts],
-                device=self.device,
-                dtype=torch.int64,
-            )
-            dist.all_reduce(deltas, op=dist.ReduceOp.SUM)
-            received_count_total, valid_inserts = deltas.tolist()
-        self.agent_steps += received_count_total
-        if n_step_accumulator is not None and self.agent_steps >= self.config["total_timesteps"]:
-            tail_transitions, tail_horizons = n_step_accumulator.flush()
-            tail_count = tail_transitions[0].shape[0]
-            quota_discarded += tail_count
-            remaining_quota = max(0, insert_target - local_valid_inserts)
-            selected_rows = None
-            if tail_count > remaining_quota:
-                selected_rows = torch.randperm(
-                    tail_count, device=tail_transitions[0].device,
-                )[:remaining_quota]
-                tail_transitions = tuple(field[selected_rows] for field in tail_transitions)
-                tail_horizons = tail_horizons[selected_rows]
-            final_insert_count = tail_transitions[0].shape[0]
-            if final_insert_count:
-                if replay_size < self.batch_size:
-                    self.replay.add(*tail_transitions)
-                else:
-                    replace_indices = refresh_indices[
-                        local_valid_inserts:local_valid_inserts + final_insert_count
-                    ]
-                    self.replay.replace(replace_indices, *tail_transitions)
-                    self.replay_eviction_cursor = (
-                        self.replay_eviction_cursor + final_insert_count
-                    ) % replay_size
-                inserted_horizon_sum += int(tail_horizons.sum().item())
-                inserted_horizon_count += final_insert_count
-                local_valid_inserts += final_insert_count
-                quota_discarded -= final_insert_count
-            additional_insert_count = final_insert_count
-            if self.distributed:
-                additional_count = torch.tensor(
-                    additional_insert_count, device=self.device, dtype=torch.int64,
-                )
-                dist.all_reduce(additional_count, op=dist.ReduceOp.SUM)
-                additional_insert_count = int(additional_count.item())
-            valid_inserts += additional_insert_count
-        self.valid_inserts += valid_inserts
-        self.nstep_logged_horizon_sum += inserted_horizon_sum
-        self.nstep_logged_insert_count += inserted_horizon_count
-        self.nstep_logged_quota_discarded += quota_discarded
-        self.nstep_logged_pending_starts = (
-            n_step_accumulator.pending_count if n_step_accumulator is not None else 0
-        )
-        profile.end()
+            group = self.vecenvs[group_idx]
+            for column in range(width):
+                self.profile("env", self.epoch)
+                obs, reward, terminal, truncated, infos, ids, mask = group.recv()
+                rows = torch.as_tensor(ids, device=self.actions.device) + group_idx * self.group_rows
+                policy_obs = torch.as_tensor(obs, device=self.device, dtype=torch.float32)
+                self.profile("eval_forward", self.epoch)
+                if self.device.type == "cuda":
+                    torch.compiler.cudagraph_mark_step_begin()
+                with self.amp_context:
+                    logits = self.policy(policy_obs)
+                action, logprob, _, control = pytorch.sample_logits(logits.float(),
+                    env_continuous=self.env_continuous, policy=self.uncompiled_policy)
+                self.profile("eval_copy", self.epoch)
+                stored_obs = obs if self.observations.device.type == "cpu" else policy_obs
+                for storage, data in ((self.observations, stored_obs), (self.actions, action),
+                        (self.logprobs, logprob), (self.rewards, reward), (self.terminals, terminal),
+                        (self.truncations, truncated), (self.masks, mask)):
+                    storage[rows, column] = torch.as_tensor(data, device=storage.device, dtype=storage.dtype)
+                self.stats["obs/max"].append(policy_obs.max().item())
+                self.stats["obs/min"].append(policy_obs.min().item())
+                self.stats["obs/mean"].append(policy_obs.mean().item())
+                for info in infos:
+                    for key, value in pufferlib.unroll_nested_dict(info):
+                        if not key.startswith(FINAL_OBSERVATIONS_INFO_KEY):
+                            self.stats[key].extend(np.asarray(value).reshape(-1).tolist())
+                self.profile("env", self.epoch)
+                group.send((control if self.env_continuous else action).cpu().numpy())
+            start = group_idx * self.group_rows
+            valid += int(self.masks[start:start + self.group_rows, :width-1].sum().item())
+            received += self.group_rows * width
+            receives_left -= width
+            self.group_lengths[group_idx] = width
+            self.next_group = (group_idx + 1) % ROLLOUT_GROUPS
+        self.global_step += received
+        self.agent_steps += received * self.world_size
+        self.valid_inserts += ppo.dist_sum(valid, self.device)
+        self.profile.end()
         return pufferlib.utils.reduce_environment_metrics(self.stats)
 
     def train(self):
@@ -2586,8 +1589,6 @@ class PuffeSAC:
         experience_filter = self.experience_filter
         if experience_filter is not None:
             experience_filter.begin_cycle()
-            self._filtered_critic_metric_sums.zero_()
-            self._filtered_actor_metric_sums.zero_()
         if self.device.type == "cuda":
             torch.compiler.cudagraph_mark_step_begin()
         profile = self.profile
@@ -2595,19 +1596,7 @@ class PuffeSAC:
         profile("train", epoch)
         profile("train_misc", epoch, nest=True)
         losses = defaultdict(float)
-        replay_ready = True
-        if self.distributed:
-            ready = torch.tensor(
-                int(len(self.replay) == self.batch_size),
-                device=self.device,
-                dtype=torch.int32,
-            )
-            dist.all_reduce(ready, op=dist.ReduceOp.MIN)
-            replay_ready = bool(ready.item())
-        if replay_ready:
-            updates = self._train_sac_transition(losses, profile, epoch)
-        else:
-            updates = 0
+        updates = self._train_sac_transition(losses, profile, epoch)
         profile("train_misc", epoch)
         if updates and self.config["anneal_lr"]:
             if self.scheduler.last_epoch < self.scheduler.T_max:
@@ -2642,11 +1631,6 @@ class PuffeSAC:
         return logs
 
     @torch.no_grad()
-    def _compute_targets(self, mb_rewards, mb_next_obs, mb_discounts):
-        next_value, _, _ = self._soft_bootstrap(mb_next_obs)
-        return mb_rewards + mb_discounts * next_value
-
-    @torch.no_grad()
     def _soft_bootstrap(self, next_obs):
         """Return V and its per-action terms from the same actor and target-critic pass."""
         with self.amp_context:
@@ -2659,204 +1643,60 @@ class PuffeSAC:
             soft_q = minimum_q - self.alpha * logprobs
         return (logprobs.exp() * soft_q).sum(-1), logprobs, minimum_q
 
-    def _sequence_bootstraps(self, slots, selected):
-        """Evaluate selected successor states within their original microbatch boundaries."""
+    @torch.no_grad()
+    def _row_targets(self, rows, width, starts=slice(None)):
+        """Return Y[t] for each start column; the last receive supplies only an endpoint."""
+        columns = torch.arange(width, device=rows.device)
+        slots = (rows[:, None] * self.horizon + columns).flatten()
+        values = torch.empty(slots.numel(), device=self.device)
+        estimator = self.config["return_estimator"]
+        retrace = estimator == "retrace"
+        if retrace:
+            recorded_q = torch.empty_like(values)
+            coefficients = torch.empty_like(values)
         for start in range(0, slots.numel(), self.max_minibatch_size):
-            rows = selected[start:start + self.max_minibatch_size].nonzero(as_tuple=True)[0] + start
-            if rows.numel():
-                next_obs = self.replay.transitions.next_observations[slots[rows]]
-                next_obs = next_obs.to(self.device, non_blocking=True)
-                yield rows.to(self.device), self._soft_bootstrap(next_obs)
+            batch = slice(start, start + self.max_minibatch_size)
+            indices = slots[batch]
+            obs = self.observations.flatten(0, 1)[indices].to(self.device)
+            value, log_pi, min_q = self._soft_bootstrap(obs)
+            values[batch] = value
+            if retrace:
+                actions = self.actions.view(-1)[indices].to(self.device).unsqueeze(1)
+                log_mu = self.logprobs.view(-1)[indices].to(self.device)
+                coefficients[batch] = self.config["retrace_lambda"] * (
+                    log_pi.gather(1, actions).flatten() - log_mu).clamp_max(0).exp()
+                recorded_q[batch] = min_q.gather(1, actions).flatten()
 
-    @torch.no_grad()
-    def _prepare_sequence_targets(self, replay_indices, segment_offsets):
-        """Freeze scalar returns for a logical batch before filtering or gradient microbatches."""
-        slots = replay_indices.to(self.replay.device)
-        rewards = self.replay.transitions.rewards[slots].to(self.device)
-        replay_discounts = self.replay.transitions.discounts[slots]
-        bootstrap = replay_discounts != 0
-        discounts = replay_discounts.to(self.device)
-        next_values = torch.zeros_like(rewards)
-        if self.config["return_estimator"] == "pql":
-            for rows, (values, _, _) in self._sequence_bootstraps(slots, bootstrap):
-                next_values[rows] = values
-            return compute_pql_targets(
-                rewards, discounts, next_values, segment_offsets, self.config["pql_lambda"])
-
-        # Linked rows also supply the next action's ratio when gamma is zero.
-        linked = torch.ones_like(bootstrap)
-        linked[segment_offsets[1:] - 1] = False
-        bootstrap |= linked
-        linked = linked.to(self.device)
-        actions, log_mu = (field.to(self.device) for field in self.replay.get_behavior_actions(slots))
-        coefficients = torch.zeros_like(rewards)
-        recorded_q = torch.empty_like(rewards)
-        for rows, (values, logprobs, minimum_q) in self._sequence_bootstraps(slots, bootstrap):
-            next_values[rows] = values
-            has_successor = linked[rows]
-            successors = rows[has_successor] + 1
-            next_actions = actions[successors]
-            recorded_q[successors] = minimum_q[has_successor, next_actions]
-            log_ratio = logprobs[has_successor, next_actions] - log_mu[successors]
-            coefficients[successors] = self.config["retrace_lambda"] * log_ratio.clamp_max(0).exp()
-
-        self.retrace_coefficient_sum += coefficients.sum(dtype=torch.float64)
-        self.retrace_edge_count += slots.numel() - (len(segment_offsets) - 1)
-        return compute_retrace_targets(
-            rewards + discounts * next_values, discounts, coefficients, recorded_q, segment_offsets)
-
-    @torch.no_grad()
-    def _prepare_n_step_targets(self, replay_indices):
-        """Cache the existing n-step targets for one original logical batch."""
-        target_values = torch.empty(replay_indices.numel(), device=self.device, dtype=torch.float32)
-        for micro_start in range(0, replay_indices.numel(), self.max_minibatch_size):
-            micro_indices = replay_indices[micro_start:micro_start + self.max_minibatch_size]
-            _, _, mb_rewards, mb_next_obs, mb_discounts = self.replay.get_batch(micro_indices)
-            mb_rewards = mb_rewards.to(self.device, non_blocking=True)
-            mb_next_obs = mb_next_obs.to(self.device, non_blocking=True)
-            mb_discounts = mb_discounts.to(self.device, non_blocking=True)
-            mb_targets = self._compute_targets(mb_rewards, mb_next_obs, mb_discounts)
-            target_values[micro_start:micro_start + micro_indices.numel()] = mb_targets.float()
-        return target_values
-
-    @torch.no_grad()
-    def _score_experience_filter_candidates(self, replay_indices, targets):
-        """Score every original candidate once with the current online twin critics."""
-        scores = torch.empty(replay_indices.numel(), device=self.device, dtype=torch.float32)
-        for micro_start in range(0, replay_indices.numel(), self.max_minibatch_size):
-            micro_indices = replay_indices[micro_start:micro_start + self.max_minibatch_size]
-            mb_obs, mb_actions, _, _, _ = (
-                tensor.to(self.device, non_blocking=True)
-                for tensor in self.replay.get_batch(micro_indices)
-            )
-            with self.amp_context:
-                q1, q2 = self.critic(mb_obs)
-            action_indices = mb_actions.unsqueeze(-1)
-            q1_recorded = q1.float().gather(1, action_indices).squeeze(-1)
-            q2_recorded = q2.float().gather(1, action_indices).squeeze(-1)
-            target_chunk = targets[micro_start:micro_start + micro_indices.numel()]
-            scores[micro_start:micro_start + micro_indices.numel()] = torch.maximum(
-                (target_chunk - q1_recorded).abs(),
-                (target_chunk - q2_recorded).abs(),
-            )
-        return scores
-
-    def _critic_loss_sum(self, mb_obs, mb_actions, mb_targets):
-        """Return per-row critic loss and metric sums for filtered updates."""
-        with self.amp_context:
-            q1, q2 = self.critic_train(mb_obs)
-        q1 = q1.float().gather(1, mb_actions.unsqueeze(-1)).squeeze(-1)
-        q2 = q2.float().gather(1, mb_actions.unsqueeze(-1)).squeeze(-1)
-        mb_targets = mb_targets.float()
-        loss_rows = (q1 - mb_targets).square() + (q2 - mb_targets).square()
-        diagnostics = self._collapse_diagnostics_tracker
-        if diagnostics is not None:
-            diagnostics.add_td_errors(q1, q2, mb_targets)
-        return loss_rows.sum(), q1.detach().sum(), q2.detach().sum(), mb_targets.detach().sum()
-
-    def _train_filtered_critic(
-        self, replay_indices, targets, keep_mask, global_retained_count,
-        profile, epoch, diagnostics,
-    ):
-        """Fit retained rows with synchronized DDP rounds, including empty ranks."""
-        if global_retained_count == 0:
-            return
-
-        retained_positions = torch.nonzero(keep_mask, as_tuple=False).flatten()
-        retained_positions_cpu = retained_positions.to(device="cpu")
-        local_retained_count = retained_positions_cpu.numel()
-        local_round_count = math.ceil(local_retained_count / self.max_minibatch_size)
-        round_count = torch.tensor(local_round_count, device=self.device, dtype=torch.int64)
-        if self.distributed:
-            dist.all_reduce(round_count, op=dist.ReduceOp.MAX)
-        global_round_count = int(round_count.item())
-        if global_round_count <= 0:
-            raise RuntimeError("Nonempty global SAC critic selection has no synchronized rounds")
-
-        self.critic_optimizer.zero_grad(set_to_none=True)
-        local_metric_sums = torch.zeros(5, device=self.device, dtype=torch.float64)
-        for round_idx in range(global_round_count):
-            micro_start = round_idx * self.max_minibatch_size
-            micro_end = min(micro_start + self.max_minibatch_size, local_retained_count)
-            has_local_rows = micro_start < micro_end
-            if has_local_rows:
-                candidate_positions_cpu = retained_positions_cpu[micro_start:micro_end]
-                candidate_positions = candidate_positions_cpu.to(self.device, non_blocking=True)
-                micro_indices = replay_indices[candidate_positions_cpu]
-                profile("train_copy", epoch)
-                mb_obs, mb_actions, _, _, _ = (
-                    tensor.to(self.device, non_blocking=True)
-                    for tensor in self.replay.get_batch(micro_indices)
-                )
-                mb_targets = targets[candidate_positions]
+        values = values.view(-1, width)
+        rewards, terminal, truncated, valid = (
+            field[rows, 1:width].to(self.device)
+            for field in (self.rewards, self.terminals, self.truncations, self.masks))
+        gamma = self.config["gamma"]
+        continues = valid & ~terminal & ~truncated
+        # Drive has already reset by a timeout receive. PPO uses the pre-action value there.
+        bootstrap = torch.where(continues, values[:, 1:], 0.)
+        bootstrap = torch.where(truncated & ~terminal, values[:, :-1], bootstrap)
+        targets = rewards + gamma * bootstrap
+        if retrace:
+            weights = coefficients.view(-1, width)[:, 1:]
+            baseline = recorded_q.view(-1, width)[:, 1:]
+            edges = continues & self.masks[rows, :width-1].to(self.device)
+            edges[:, -1] = False
+            edges = edges.flatten()[starts]
+            self.retrace_coefficient_sum += weights.flatten()[starts][edges].sum()
+            self.retrace_edge_count += edges.sum()
+        else:
+            weights = self.config["pql_lambda"] if estimator == "pql" else 1.
+            baseline = values[:, 1:]
+        for col in range(width - 3, -1, -1):
+            if estimator == "n_step":
+                extended = rewards[:, col] + gamma * targets[:, col + 1]
             else:
-                candidate_positions = None
-                micro_indices = replay_indices[:1]
-                profile("train_copy", epoch)
-                mb_obs = self.replay.get_batch(micro_indices)[0].to(
-                    self.device, non_blocking=True,
-                )
-                mb_actions = None
-                mb_targets = None
-            profile("train_forward", epoch)
-            last_global_round = round_idx + 1 == global_round_count
-            sync_context = (
-                self.ddp_critic.no_sync()
-                if self.distributed and not last_global_round
-                else nullcontext()
-            )
-            with sync_context:
-                if has_local_rows:
-                    loss_sum, q1_sum, q2_sum, target_sum = self._critic_loss_sum(
-                        mb_obs, mb_actions, mb_targets,
-                    )
-                    gradient_loss = loss_sum * (self.world_size / global_retained_count)
-                    local_metric_sums += torch.stack((
-                        loss_sum.detach().to(torch.float64),
-                        q1_sum.to(torch.float64),
-                        q2_sum.to(torch.float64),
-                        target_sum.to(torch.float64),
-                        torch.tensor(
-                            micro_end - micro_start, device=self.device, dtype=torch.float64,
-                        ),
-                    ))
-                else:
-                    with self.amp_context:
-                        q1, q2 = self.critic_train(mb_obs)
-                    gradient_loss = (q1.float().sum() + q2.float().sum()) * 0.0
-                profile("learn", epoch)
-                gradient_loss.backward()
-
-        global_metric_sums = local_metric_sums.clone()
-        if self.distributed:
-            dist.all_reduce(global_metric_sums, op=dist.ReduceOp.SUM)
-        self._filtered_critic_metric_sums += global_metric_sums
-
-        if self.config["max_grad_norm"] is not None:
-            critic_grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.critic.parameters(), self.config["max_grad_norm"],
-            )
-            if diagnostics is not None:
-                diagnostics.add_grad_norm("critic", critic_grad_norm, self.config["max_grad_norm"])
-        self.critic_optimizer.step()
-        self.experience_filter.mark_critic_step()
-
-    def _critic_loss(self, mb_obs, mb_actions, mb_targets):
-        with self.amp_context:
-            q1, q2 = self.critic_train(mb_obs)
-        q1 = q1.float()
-        q2 = q2.float()
-        q1 = q1.gather(1, mb_actions.unsqueeze(-1)).squeeze(-1)
-        q2 = q2.gather(1, mb_actions.unsqueeze(-1)).squeeze(-1)
-        loss = F.mse_loss(q1, mb_targets) + F.mse_loss(q2, mb_targets)
-        diagnostics = self._collapse_diagnostics_tracker
-        if diagnostics is not None:
-            diagnostics.add_td_errors(q1, q2, mb_targets)
-        return loss, q1.detach().mean(), q2.detach().mean()
-
-    def _policy_loss(self, mb_obs):
-        loss_rows, entropy_rows = self._policy_loss_rows(mb_obs)
-        return loss_rows.mean(), entropy_rows.mean()
+                weight = weights[:, col] if retrace else weights
+                correction = weight * (targets[:, col + 1] - baseline[:, col])
+                extended = targets[:, col] + gamma * correction
+            targets[:, col] = torch.where(continues[:, col], extended, targets[:, col])
+        return targets
 
     def _policy_loss_rows(self, mb_obs, record_diagnostics=True):
         with self.amp_context:
@@ -2869,373 +1709,185 @@ class PuffeSAC:
         q2 = q2.float()
         minimum_q = torch.minimum(q1, q2)
         alpha = self.alpha
-        loss_rows = (probs * (alpha * logprobs - minimum_q)).sum(-1)
+        actor_q = minimum_q
+        if self.config["normalize_actor_q"]:
+            std, mean = torch.std_mean(minimum_q, dim=-1, correction=0, keepdim=True)
+            actor_q = (minimum_q - mean) / std.clamp_min(ACTOR_Q_STD_FLOOR)
+        loss_rows = (probs * (alpha * logprobs - actor_q)).sum(-1)
         entropy_rows = -(probs * logprobs).sum(-1)
         diagnostics = self._collapse_diagnostics_tracker
         if record_diagnostics and diagnostics is not None:
             diagnostics.add_policy(logits, probs, minimum_q, alpha)
         return loss_rows, entropy_rows.detach()
 
-    def _train_filtered_actor(
-        self, replay_indices, keep_mask, global_retained_count, profile, epoch, diagnostics,
-    ):
-        """Fit retained rows with synchronized DDP rounds, including empty ranks."""
-        if global_retained_count == 0:
-            return None
-
-        retained_positions = torch.nonzero(keep_mask, as_tuple=False).flatten()
-        retained_positions_cpu = retained_positions.to(device="cpu")
-        local_retained_count = retained_positions_cpu.numel()
-        local_round_count = math.ceil(local_retained_count / self.max_minibatch_size)
-        round_count = torch.tensor(local_round_count, device=self.device, dtype=torch.int64)
+    def _optimizer_step(self, role, slots, targets, global_count, profile, epoch):
+        """Sum real samples across ranks; empty ranks still participate in DDP backward."""
+        critic = role == "critic"
+        model = self.ddp_critic if critic else self.ddp_policy
+        optimizer = self.critic_optimizer if critic else self.optimizer
+        diagnostics = self._collapse_diagnostics_tracker
+        totals = torch.zeros(4 if critic else 2, device=self.device, dtype=torch.float64)
+        optimizer.zero_grad(set_to_none=True)
+        round_count = math.ceil(slots.numel() / self.max_minibatch_size)
         if self.distributed:
-            dist.all_reduce(round_count, op=dist.ReduceOp.MAX)
-        global_round_count = int(round_count.item())
-        if global_round_count <= 0:
-            raise RuntimeError("Nonempty global SAC actor selection has no synchronized rounds")
-
-        self.optimizer.zero_grad(set_to_none=True)
-        local_metric_sums = torch.zeros(2, device=self.device, dtype=torch.float64)
-        for round_idx in range(global_round_count):
-            micro_start = round_idx * self.max_minibatch_size
-            micro_end = min(micro_start + self.max_minibatch_size, local_retained_count)
-            has_local_rows = micro_start < micro_end
-            if has_local_rows:
-                candidate_positions_cpu = retained_positions_cpu[micro_start:micro_end]
-                micro_indices = replay_indices[candidate_positions_cpu]
-                profile("train_copy", epoch)
-                mb_obs = self.replay.get_batch(micro_indices)[0].to(
-                    self.device, non_blocking=True,
-                )
-            else:
-                # DDP requires every rank to run the same number of forwards.
-                # The state-free policy validation makes this sentinel safe.
-                micro_indices = replay_indices[:1]
-                profile("train_copy", epoch)
-                mb_obs = self.replay.get_batch(micro_indices)[0].to(
-                    self.device, non_blocking=True,
-                )
+            rounds = torch.tensor(round_count, device=self.device)
+            dist.all_reduce(rounds, op=dist.ReduceOp.MAX)
+            round_count = rounds.item()
+        for idx in range(round_count):
+            chunk = slice(idx * self.max_minibatch_size, (idx + 1) * self.max_minibatch_size)
+            selected = slots[chunk]
+            occupied = selected.numel() > 0
+            if not occupied:
+                selected = slots.new_zeros(1)
+            profile("train_copy", epoch)
+            obs = self.observations.flatten(0, 1)[selected].to(self.device)
+            sync = model.no_sync() if self.distributed and idx + 1 < round_count else nullcontext()
             profile("train_forward", epoch)
-            last_global_round = round_idx + 1 == global_round_count
-            sync_context = (
-                self.ddp_policy.no_sync()
-                if self.distributed and not last_global_round
-                else nullcontext()
-            )
-            with sync_context:
-                loss_rows, entropy_rows = self._policy_loss_rows(
-                    mb_obs, record_diagnostics=has_local_rows,
-                )
-                if has_local_rows:
-                    loss_sum = loss_rows.sum()
-                    gradient_loss = loss_sum * (self.world_size / global_retained_count)
-                    local_metric_sums += torch.stack((
-                        loss_sum.detach().to(torch.float64),
-                        entropy_rows.sum().to(torch.float64),
-                    ))
+            with sync:
+                if critic:
+                    with self.amp_context:
+                        q1, q2 = self.critic_train(obs)
+                    actions = self.actions.view(-1)[selected].to(self.device).unsqueeze(1)
+                    q1 = q1.float().gather(1, actions).flatten()
+                    q2 = q2.float().gather(1, actions).flatten()
+                    loss = (q1.sum() + q2.sum()) * 0.0
+                    if occupied:
+                        target = targets[chunk]
+                        loss = ((q1 - target).square() + (q2 - target).square()).sum()
+                        totals += torch.stack((loss.detach(), q1.detach().sum(), q2.detach().sum(), target.sum()))
+                        if diagnostics is not None:
+                            diagnostics.add_td_errors(q1, q2, target)
                 else:
-                    gradient_loss = loss_rows.sum() * 0.0
+                    losses, entropy = self._policy_loss_rows(obs, record_diagnostics=occupied)
+                    loss = losses.sum()
+                    if occupied:
+                        totals += torch.stack((loss.detach(), entropy.sum()))
+                    else:
+                        loss = loss * 0.0
                 profile("learn", epoch)
-                gradient_loss.backward()
-
-        global_metric_sums = local_metric_sums.clone()
-        if self.distributed:
-            dist.all_reduce(global_metric_sums, op=dist.ReduceOp.SUM)
-
-        if self.config["max_grad_norm"] is not None:
-            actor_grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.policy.parameters(), self.config["max_grad_norm"],
-            )
+                (loss * (self.world_size / global_count)).backward()
+        clip = self.config["max_grad_norm"]
+        if clip is not None:
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
             if diagnostics is not None:
-                diagnostics.add_grad_norm("actor", actor_grad_norm, self.config["max_grad_norm"])
-        self.optimizer.step()
-        self.experience_filter.mark_actor_step(global_retained_count)
-        return {
-            "policy_loss_sum": global_metric_sums[0].item(),
-            "entropy_sum": global_metric_sums[1].item(),
-            "policy_loss": (global_metric_sums[0] / global_retained_count).item(),
-            "entropy": (global_metric_sums[1] / global_retained_count).item(),
-            "local_entropy_sum": local_metric_sums[1],
-            "local_retained_count": local_retained_count,
-            "actor_rows": global_retained_count,
-        }
+                diagnostics.add_grad_norm(role, norm, clip)
+        optimizer.step()
+        if not critic and diagnostics is not None and slots.numel():
+            diagnostics.add_entropy_update_mean(totals[1] / slots.numel())
+        if self.distributed:
+            dist.all_reduce(totals)
+        return totals
 
-    def _update_target_entropy(
-        self, entropy_sum, logical_batch_count, agent_steps=None, global_mean_entropy=None,
-    ):
-        target_entropy_controller = self.target_entropy_controller
-        if target_entropy_controller is None:
-            return
-        if global_mean_entropy is None:
-            entropy_totals = torch.stack((
-                entropy_sum.detach().to(dtype=torch.float64),
-                torch.tensor(logical_batch_count, device=self.device, dtype=torch.float64),
-            ))
-            if self.distributed:
-                dist.all_reduce(entropy_totals, op=dist.ReduceOp.SUM)
-            global_mean_entropy = (entropy_totals[0] / entropy_totals[1]).item()
-        if agent_steps is None:
-            agent_steps = self.agent_steps
-        target_entropy_controller.observe(
-            global_mean_entropy,
-            agent_steps=agent_steps,
-        )
+    def _row_batches(self):
+        """Yield rows and the range of flattened action starts in each logical minibatch."""
+        groups_by_width = defaultdict(list)
+        for group, width in enumerate(self.group_lengths):
+            if width >= 2:
+                groups_by_width[width].append(group)
+
+        epochs = range(self.config["update_epochs"])
+        for _, (width, groups) in itertools.product(epochs, groups_by_width.items()):
+            device = self.actions.device
+            rows = torch.cat([torch.arange(g * self.group_rows, (g + 1) * self.group_rows,
+                device=device) for g in groups])
+            rows = rows[torch.randperm(len(rows), device=device)]
+            stride = width - 1
+            count = len(rows) * stride
+            for start in range(0, count, self.minibatch_size):
+                end = min(start + self.minibatch_size, count)
+                offset = start % stride
+                yield rows[start // stride:math.ceil(end / stride)], width, slice(offset, offset + end - start)
 
     def _train_sac_transition(self, losses, profile, epoch):
+        """Shuffle agent rows, freeze logical-batch targets, then optimize valid starts."""
+        if self.config["log_collapse_diagnostics"] and self._collapse_diagnostics_tracker is None:
+            self._collapse_diagnostics_tracker = SACCollapseDiagnostics(self.device)
         experience_filter = self.experience_filter
-        estimator = self.config["return_estimator"]
-        sequence_enabled = estimator in SEQUENCE_ESTIMATORS
-        if self.config["log_collapse_diagnostics"]:
-            diagnostics = self._collapse_diagnostics_tracker
-            if diagnostics is None:
-                diagnostics = SACCollapseDiagnostics(self.device)
-                self._collapse_diagnostics_tracker = diagnostics
-        else:
-            diagnostics = None
-            self._collapse_diagnostics_tracker = None
-        replay_size = len(self.replay)
-        if replay_size < self.batch_size:
-            return 0
-        minibatches_per_epoch = math.ceil(replay_size / self.minibatch_size)
-        total_minibatches = self.config["update_epochs"] * minibatches_per_epoch
-        total_sampled_transitions = replay_size * self.config["update_epochs"]
-        replay_indices = None
-        sequence_batches = None
-        completed_update_count = 0
-        for logical_update_idx in range(total_minibatches):
-            minibatch_idx = logical_update_idx % minibatches_per_epoch
-            if minibatch_idx == 0:
-                if sequence_enabled:
-                    sequence_batches = self.replay.build_epoch_batches(
-                        self.config[f"{estimator}_horizon"], self.minibatch_size,
-                    )
-                else:
-                    replay_indices = torch.randperm(replay_size, device="cpu")
-            start_idx = minibatch_idx * self.minibatch_size
-            if sequence_enabled:
-                mb_indices, segment_offsets = sequence_batches[minibatch_idx]
+        storage = self.actions.device
+        updates = actor_count = critic_count = 0
+        totals = torch.zeros(7, dtype=torch.float64, device=self.device)
+        for rows, width, starts in self._row_batches():
+            columns = torch.arange(width - 1, device=storage)
+            slots = (rows[:, None] * self.horizon + columns).flatten()[starts]
+            valid = self.masks.view(-1)[slots]
+            slots = slots[valid]
+            candidates = ppo.dist_sum(slots.numel(), self.device)
+            if not candidates:
+                continue
+            profile("target", epoch)
+            targets = self._row_targets(rows, width, starts).flatten()[starts][valid.to(self.device)]
+            critic_slots, critic_targets, retained = slots, targets, candidates
+            if experience_filter is not None:
+                scores = self._score_candidates(slots, targets)
+                keep, metrics = experience_filter.select(scores)
+                critic_slots = slots[keep.to(storage)]
+                critic_targets = targets[keep]
+                retained = metrics["retained_count"]
+            if retained:
+                totals[:4] += self._optimizer_step("critic", critic_slots, critic_targets,
+                    retained, profile, epoch)
+                critic_count += retained
                 if experience_filter is not None:
-                    profile("filter_target", epoch)
-                sequence_targets = self._prepare_sequence_targets(mb_indices, segment_offsets)
-                if experience_filter is not None:
-                    profile("filter_score", epoch)
-            else:
-                mb_indices = replay_indices[start_idx:start_idx + self.minibatch_size]
-            logical_batch_count = mb_indices.numel()
-            filter_metrics = None
-            if experience_filter is None:
-                self.critic_optimizer.zero_grad(set_to_none=True)
-                critic_loss_value = 0.0
-                q1_value = 0.0
-                q2_value = 0.0
-                target_value = 0.0
-                for micro_start in range(0, logical_batch_count, self.max_minibatch_size):
-                    micro_indices = mb_indices[micro_start:micro_start + self.max_minibatch_size]
-                    micro_count = micro_indices.numel()
-                    profile("train_copy", epoch)
-                    mb_obs, mb_actions, mb_rewards, mb_next_obs, mb_discounts = (
-                        tensor.to(self.device, non_blocking=True)
-                        for tensor in self.replay.get_batch(micro_indices)
-                    )
-                    profile("train_forward", epoch)
-                    last_microbatch = micro_start + micro_count == logical_batch_count
-                    sync_context = (
-                        self.ddp_critic.no_sync()
-                        if self.distributed and not last_microbatch
-                        else nullcontext()
-                    )
-                    with sync_context:
-                        if sequence_enabled:
-                            mb_targets = sequence_targets[micro_start:micro_start + micro_count]
-                        else:
-                            mb_targets = self._compute_targets(
-                                mb_rewards, mb_next_obs, mb_discounts,
-                            )
-                        critic_loss, q1, q2 = self._critic_loss(mb_obs, mb_actions, mb_targets)
-                        profile("learn", epoch)
-                        (critic_loss * (micro_count / logical_batch_count)).backward()
-                    critic_loss_value += (
-                        critic_loss.detach().item() * micro_count / logical_batch_count
-                    )
-                    q1_value += q1.item() * micro_count / logical_batch_count
-                    q2_value += q2.item() * micro_count / logical_batch_count
-                    target_value += mb_targets.mean().item() * micro_count / logical_batch_count
-
-                if self.config["max_grad_norm"] is not None:
-                    critic_grad_norm = torch.nn.utils.clip_grad_norm_(
-                        self.critic.parameters(), self.config["max_grad_norm"],
-                    )
-                    if diagnostics is not None:
-                        diagnostics.add_grad_norm(
-                            "critic", critic_grad_norm, self.config["max_grad_norm"],
-                        )
-                self.critic_optimizer.step()
-
-                update_losses = dict(
-                    critic_loss=critic_loss_value,
-                    q1=q1_value,
-                    q2=q2_value,
-                    target=target_value,
-                )
-            else:
-                if sequence_enabled:
-                    filter_targets = sequence_targets
-                else:
-                    profile("filter_target", epoch)
-                    filter_targets = self._prepare_n_step_targets(mb_indices)
-                    profile("filter_score", epoch)
-                candidate_scores = self._score_experience_filter_candidates(
-                    mb_indices, filter_targets,
-                )
-                profile("filter_select", epoch)
-                keep_mask, filter_metrics = experience_filter.select(candidate_scores)
-                self._train_filtered_critic(
-                    mb_indices,
-                    filter_targets,
-                    keep_mask,
-                    filter_metrics["retained_count"],
-                    profile,
-                    epoch,
-                    diagnostics,
-                )
-                update_losses = {}
-                if (experience_filter.config["apply_to"] == "actor_critic"
-                        and filter_metrics["retained_count"] == 0):
-                    self.sampled_transitions += logical_batch_count * self.world_size
+                    experience_filter.mark_critic_step()
+            self.sampled_transitions += candidates
+            if experience_filter is not None and experience_filter.config["apply_to"] == "actor_critic":
+                slots, candidates = critic_slots, retained
+                if not candidates:
                     continue
-            actor_metrics = None
-            if (experience_filter is not None
-                    and experience_filter.config["apply_to"] == "actor_critic"):
-                actor_metrics = self._train_filtered_actor(
-                    mb_indices, keep_mask, filter_metrics["retained_count"],
-                    profile, epoch, diagnostics,
-                )
-                policy_loss_value = actor_metrics["policy_loss"]
-                mean_entropy = torch.tensor(actor_metrics["entropy"], device=self.device)
-                update_losses["policy_loss"] = policy_loss_value
-                update_losses["entropy"] = mean_entropy.item()
-            else:
-                self.optimizer.zero_grad(set_to_none=True)
-                policy_loss_value = 0.0
-                entropy_sum = torch.zeros((), device=self.device)
-                for micro_start in range(0, logical_batch_count, self.max_minibatch_size):
-                    micro_indices = mb_indices[micro_start:micro_start + self.max_minibatch_size]
-                    micro_count = micro_indices.numel()
-                    profile("train_copy", epoch)
-                    mb_obs = self.replay.get_batch(micro_indices)[0].to(
-                        self.device, non_blocking=True,
-                    )
-                    profile("train_forward", epoch)
-                    last_microbatch = micro_start + micro_count == logical_batch_count
-                    sync_context = (
-                        self.ddp_policy.no_sync()
-                        if self.distributed and not last_microbatch else nullcontext()
-                    )
-                    with sync_context:
-                        policy_loss, entropy = self._policy_loss(mb_obs)
-                        profile("learn", epoch)
-                        (policy_loss * micro_count / logical_batch_count).backward()
-                    policy_loss_value += (
-                        policy_loss.detach().item() * micro_count / logical_batch_count
-                    )
-                    entropy_sum += entropy * micro_count
-
-                if self.config["max_grad_norm"] is not None:
-                    actor_grad_norm = torch.nn.utils.clip_grad_norm_(
-                        self.policy.parameters(), self.config["max_grad_norm"],
-                    )
-                    if diagnostics is not None:
-                        diagnostics.add_grad_norm(
-                            "actor", actor_grad_norm, self.config["max_grad_norm"],
-                        )
-                self.optimizer.step()
-                mean_entropy = entropy_sum / logical_batch_count
-                if experience_filter is not None:
-                    actor_metrics = {
-                        "local_entropy_sum": entropy_sum,
-                        "local_retained_count": logical_batch_count,
-                        "actor_rows": filter_metrics["candidate_count"],
-                    }
-                    experience_filter.mark_actor_step(actor_metrics["actor_rows"])
-                    actor_metric_sums = torch.tensor(
-                        [policy_loss_value * logical_batch_count, entropy_sum.item()],
-                        device=self.device, dtype=torch.float64,
-                    )
-                    if self.distributed:
-                        dist.all_reduce(
-                            actor_metric_sums, op=dist.ReduceOp.SUM,
-                        )
-                    actor_metrics.update({
-                        "policy_loss_sum": actor_metric_sums[0].item(),
-                        "entropy_sum": actor_metric_sums[1].item(),
-                        "policy_loss": (actor_metric_sums[0] / actor_metrics["actor_rows"]).item(),
-                        "entropy": (actor_metric_sums[1] / actor_metrics["actor_rows"]).item(),
-                    })
-
-            if diagnostics is not None:
-                diagnostics.add_entropy_update_mean(mean_entropy)
-            if experience_filter is None or experience_filter.config["apply_to"] == "critic":
-                update_losses["policy_loss"] = policy_loss_value
-                update_losses["entropy"] = mean_entropy.item()
+            actor_sums = self._optimizer_step("actor", slots, None, candidates, profile, epoch)
+            totals[4:6] += actor_sums
+            actor_count += candidates
+            entropy = (actor_sums[1] / candidates).float()
+            if experience_filter is not None:
+                experience_filter.mark_actor_step(candidates)
             if self.config["learn_alpha"]:
                 controller = self.target_entropy_controller
-                target_entropy = (
-                    controller.target_entropy if controller else self.config["target_entropy"]
-                )
-                alpha_loss = self.log_alpha * (mean_entropy - target_entropy)
+                target = controller.target_entropy if controller else self.config["target_entropy"]
+                alpha_loss = self.log_alpha * (entropy - target)
                 self.alpha_optimizer.zero_grad(set_to_none=True)
                 alpha_loss.backward()
-                if self.distributed:
-                    dist.all_reduce(
-                        self.log_alpha.grad, op=dist.ReduceOp.SUM,
-                    )
-                    self.log_alpha.grad.div_(self.world_size)
                 self.alpha_optimizer.step()
-                update_losses["alpha_loss"] = alpha_loss.detach().item()
+                totals[6] += alpha_loss.detach() * candidates
                 if experience_filter is not None:
                     experience_filter.mark_alpha_step()
-                if experience_filter is None or experience_filter.config["apply_to"] == "critic":
-                    self._update_target_entropy(entropy_sum, logical_batch_count)
-                else:
-                    self._update_target_entropy(
-                        actor_metrics["local_entropy_sum"], actor_metrics["local_retained_count"],
-                        global_mean_entropy=actor_metrics["entropy"],
-                    )
-            update_losses["alpha"] = self.alpha.item()
-            if experience_filter is not None and actor_metrics is not None:
-                actor_rows = actor_metrics["actor_rows"]
-                self._filtered_actor_metric_sums[0] += actor_metrics["policy_loss_sum"]
-                self._filtered_actor_metric_sums[1] += actor_metrics["entropy_sum"]
-                self._filtered_actor_metric_sums[2] += actor_rows
-                if (experience_filter.config["apply_to"] == "actor_critic"
-                        and "alpha_loss" in update_losses):
-                    self._filtered_actor_metric_sums[3] += update_losses["alpha_loss"] * actor_rows
-                    self._filtered_actor_metric_sums[4] += actor_rows
-
-            profile("train_misc", epoch)
-            # Polyak-update all target parameters and buffers, including encoders.
-            with torch.no_grad():
-                online = dict(self.uncompiled_critic.named_parameters()) | dict(
-                    self.uncompiled_critic.named_buffers()
-                )
-                targets = dict(self.uncompiled_target_critic.named_parameters()) | dict(
-                    self.uncompiled_target_critic.named_buffers()
-                )
-                for key, target in targets.items():
-                    if target.is_floating_point():
-                        target.lerp_(online[key], self.config["tau"])
-                    else:
-                        target.copy_(online[key])
+                if controller is not None:
+                    controller.observe(entropy.item(), agent_steps=self.agent_steps)
+            self._update_target_critic()
             if experience_filter is not None:
                 experience_filter.mark_target_step()
-
             self.learner_updates += 1
-            self.sampled_transitions += logical_batch_count * self.world_size
-            completed_update_count += 1
-            profile("train_misc", epoch)
-            for key, value in update_losses.items():
-                losses[key] += value * logical_batch_count / total_sampled_transitions
-        return completed_update_count
+            updates += 1
+        if critic_count:
+            losses.update(zip(("critic_loss", "q1", "q2", "target"), (totals[:4] / critic_count).tolist()))
+        if actor_count:
+            losses.update(zip(("policy_loss", "entropy"), (totals[4:6] / actor_count).tolist()))
+            if self.config["learn_alpha"]:
+                losses["alpha_loss"] = totals[6].item() / actor_count
+            losses["alpha"] = self.alpha.item()
+        return updates
+
+    @torch.no_grad()
+    def _score_candidates(self, slots, targets):
+        scores = torch.empty_like(targets)
+        for start in range(0, slots.numel(), self.max_minibatch_size):
+            chunk = slice(start, start + self.max_minibatch_size)
+            obs = self.observations.flatten(0, 1)[slots[chunk]].to(self.device)
+            actions = self.actions.view(-1)[slots[chunk]].to(self.device).unsqueeze(1)
+            with self.amp_context:
+                q1, q2 = self.critic(obs)
+            scores[chunk] = torch.maximum(
+                (targets[chunk] - q1.float().gather(1, actions).flatten()).abs(),
+                (targets[chunk] - q2.float().gather(1, actions).flatten()).abs())
+        return scores
+
+    @torch.no_grad()
+    def _update_target_critic(self):
+        online = self.uncompiled_critic.state_dict()
+        for name, target in self.uncompiled_target_critic.state_dict().items():
+            if target.is_floating_point():
+                target.lerp_(online[name], self.config["tau"])
+            else:
+                target.copy_(online[name])
 
     def _reduce_environment_metrics(self):
         if not self.distributed:
@@ -3279,48 +1931,8 @@ class PuffeSAC:
         self.stats = self._reduce_environment_metrics()
         self.last_stats = dict(self.stats)
         self.last_stats_epoch = self.epoch
-        if self.distributed:
-            self.losses = {
-                key: ppo.dist_mean(value, self.device)
-                for key, value in sorted(self.losses.items())
-            }
         experience_filter = self.experience_filter
-        if experience_filter is not None:
-            metric_sums = self._filtered_critic_metric_sums
-            retained_rows = int(metric_sums[4].item())
-            if retained_rows:
-                self.losses.update({
-                    "critic_loss": (metric_sums[0] / retained_rows).item(),
-                    "q1": (metric_sums[1] / retained_rows).item(),
-                    "q2": (metric_sums[2] / retained_rows).item(),
-                    "target": (metric_sums[3] / retained_rows).item(),
-                })
-            actor_sums = self._filtered_actor_metric_sums
-            actor_rows = int(actor_sums[2].item())
-            if actor_rows:
-                self.losses.update({
-                    "policy_loss": (actor_sums[0] / actor_rows).item(),
-                    "entropy": (actor_sums[1] / actor_rows).item(),
-                })
-            alpha_rows = int(actor_sums[4].item())
-            if alpha_rows and experience_filter.config["apply_to"] == "actor_critic":
-                self.losses["alpha_loss"] = (actor_sums[3] / alpha_rows).item()
         performance = {key: value["elapsed"] for key, value in self.profile}
-        nstep_metrics = torch.tensor(
-            [
-                self.nstep_logged_horizon_sum,
-                self.nstep_logged_insert_count,
-                self.nstep_logged_quota_discarded,
-                self.nstep_logged_pending_starts,
-            ],
-            device=self.device,
-            dtype=torch.float64,
-        )
-        if self.distributed:
-            dist.all_reduce(nstep_metrics, op=dist.ReduceOp.SUM)
-        inserted_horizon_sum, inserted_horizon_count, quota_discarded, pending_starts = (
-            nstep_metrics.tolist()
-        )
         logs = {
             "SPS": ppo.dist_sum(self.sps, self.device),
             "agent_steps": self.agent_steps,
@@ -3328,13 +1940,10 @@ class PuffeSAC:
             "epoch": self.epoch,
             "learning_rate": self.optimizer.param_groups[0]["lr"],
             "alpha_learning_rate": self.alpha_optimizer.param_groups[0]["lr"],
-            "replay/size": len(self.replay),
+            "replay/size": self.group_rows * sum(self.group_lengths),
             "replay/valid_inserts": self.valid_inserts,
             "replay/sampled_transitions": self.sampled_transitions,
-            "replay/mean_effective_horizon": inserted_horizon_sum / max(inserted_horizon_count, 1),
-            "replay/pending_starts": int(pending_starts),
-            "replay/quota_discarded": int(quota_discarded),
-            "sac/n_steps": self.config["n_steps"],
+            "sac/bptt_horizon": self.horizon,
             "sac/learner_updates": self.learner_updates,
             **{f"environment/{key}": value for key, value in self.stats.items()},
             **{f"losses/{key}": value for key, value in self.losses.items()},
@@ -3343,30 +1952,15 @@ class PuffeSAC:
         if experience_filter is not None:
             logs.update(experience_filter.metrics())
         estimator = self.config["return_estimator"]
-        if estimator in SEQUENCE_ESTIMATORS:
-            # Distribution summaries are explicitly rank-local, not averaged quantiles.
-            logs.update({
-                f"sac/{estimator}_horizon": self.config[f"{estimator}_horizon"],
-                f"sac/{estimator}_lambda": self.config[f"{estimator}_lambda"],
-                **{f"replay/{estimator}_rank0/{key}": value
-                   for key, value in self.replay.last_plan_metrics.items()},
-            })
+        if estimator in ("pql", "retrace"):
+            logs[f"sac/{estimator}_lambda"] = self.config[f"{estimator}_lambda"]
         if estimator == "retrace":
-            logs["replay/retrace_rank0/edge_count"] = self.retrace_edge_count
-            if self.retrace_edge_count:
-                logs["replay/retrace_rank0/mean_coefficient"] = (
-                    self.retrace_coefficient_sum.item() / self.retrace_edge_count)
+            edges = self.retrace_edge_count.item()
+            logs["replay/retrace_rank0/edge_count"] = edges
+            if edges:
+                logs["replay/retrace_rank0/mean_coefficient"] = self.retrace_coefficient_sum.item() / edges
             self.retrace_coefficient_sum.zero_()
-            self.retrace_edge_count = 0
-        elif estimator == "pql":
-            suffix_counts = self.replay.last_suffix_length_counts[1:].to(torch.float64)
-            if suffix_counts.sum() > 0:
-                tail_weights = self.config["pql_lambda"] ** torch.arange(
-                    suffix_counts.numel(), dtype=torch.float64,
-                )
-                logs["replay/pql_rank0/mean_retained_tail_weight"] = (
-                    (tail_weights * suffix_counts).sum() / suffix_counts.sum()
-                ).item()
+            self.retrace_edge_count.zero_()
         target_entropy_controller = self.target_entropy_controller
         if target_entropy_controller is not None:
             logs.update({
@@ -3387,11 +1981,6 @@ class PuffeSAC:
         diagnostics = self._collapse_diagnostics_tracker
         if diagnostics is not None:
             logs.update(diagnostics.reduce_and_reset(distributed=self.distributed))
-        self.nstep_logged_horizon_sum = 0
-        self.nstep_logged_insert_count = 0
-        self.nstep_logged_quota_discarded = 0
-        if self.config["return_estimator"] in SEQUENCE_ESTIMATORS:
-            self.replay.reset_collection_metrics()
         if self.rank != 0:
             return None
         self.logger.log(logs, self.agent_steps)
@@ -3401,14 +1990,12 @@ class PuffeSAC:
         if self.closed:
             return self.final_model_path
         self.closed = True
-        n_step_accumulator = self.n_step_accumulator
-        if n_step_accumulator is not None:
-            n_step_accumulator.clear()
         close_error = None
-        try:
-            self.vecenv.close()
-        except BaseException as error:
-            close_error = error
+        for group in self.vecenvs:
+            try:
+                group.close()
+            except BaseException as error:
+                close_error = error
         try:
             self.utilization.stop()
             self.utilization.join()
@@ -3643,8 +2230,8 @@ def _initialize_process_group(device, pufferl):
     return owned, device, dist.get_world_size(), dist.get_rank()
 
 
-def train(env_name="puffer_drive", args=None, vecenv=None, policy=None, critic=None,
-    replay=None, logger=None, early_stop_fn=None):
+def train(env_name="puffer_drive", args=None, vecenvs=None, policy=None, critic=None,
+    logger=None, early_stop_fn=None):
     """Collect a replay refresh and optimize over it until the global received-row budget."""
     args = copy.deepcopy(args) if args is not None else load_config(env_name)
     full_config = "train" in args
@@ -3654,6 +2241,7 @@ def train(env_name="puffer_drive", args=None, vecenv=None, policy=None, critic=N
     owned, device, world_size, rank = _initialize_process_group(
         train_args.get("device", DEFAULT_CONFIG["device"]), ppo)
     learner = None
+    groups = [] if vecenvs is None else list(vecenvs)
     logger = logger if rank == 0 else None
     logger_closing = False
     early_stop = False
@@ -3667,10 +2255,9 @@ def train(env_name="puffer_drive", args=None, vecenv=None, policy=None, critic=N
                 raise ValueError("Expected a DriveSAC configuration for puffer_drive")
             if state_path or model_path:
                 _restore_checkpoint_architecture(args, state_path or model_path, ppo)
-            args["env"]["capture_final_observations"] = True
             args = normalize_sac_puffer_drive_config(args, "training")
             validate_sac_puffer_drive_config(args, "training")
-            if vecenv is None:
+            if not groups:
                 ppo.validate_puffer_drive_resources(args, "training")
             scheduled = ppo.drive_benchmark.validate_training_evaluation_config(
                 args, allow_agent_steps=True)
@@ -3690,32 +2277,30 @@ def train(env_name="puffer_drive", args=None, vecenv=None, policy=None, critic=N
             random.seed(model_seed)
             np.random.seed(model_seed % 2**32)
             torch.manual_seed(model_seed)
-            if vecenv is None:
-                vecenv = ppo.load_env(env_name, args, seed=env_seed)
-            if not vecenv.driver_env.capture_final_observations:
-                raise ValueError("SAC collection requires capture_final_observations=True")
-            config = resolve_sac_batch_sizes(config, vecenv)
-            train_args.update(
-                batch_size=config["batch_size"], minibatch_size=config["minibatch_size"])
+            if not groups:
+                vec = dict(args["vec"])
+                wrappers, remainder = divmod(vec["num_envs"], ROLLOUT_GROUPS)
+                if not wrappers or remainder or vec["batch_size"] not in (wrappers, "auto", None):
+                    raise ValueError("vec.num_envs must divide into three equal groups; "
+                        "set vec.batch_size to auto or one group's wrapper count")
+                vec.update(num_envs=wrappers, batch_size=wrappers)
+                if vec["num_workers"] != "auto":
+                    workers, remainder = divmod(vec["num_workers"], ROLLOUT_GROUPS)
+                    if not workers or remainder:
+                        raise ValueError("vec.num_workers must divide into three equal groups or be auto")
+                    vec["num_workers"] = workers
+                group_args = dict(args, vec=vec)
+                for idx in range(ROLLOUT_GROUPS):
+                    group_seed = None if env_seed is None else int(
+                        np.random.SeedSequence([env_seed, idx]).generate_state(1)[0])
+                    groups.append(ppo.load_env(env_name, group_args, seed=group_seed))
+            vecenv = groups[0]
             if policy is None:
                 policy = load_policy(args, vecenv, env_name)
             elif model_path:
                 _load_actor_weights(policy, model_path, device, ppo)
             if critic is None:
                 critic = DriveSACCritic(vecenv.driver_env, **args["policy"]).to(device=device)
-            if replay is None:
-                on_cpu = config.get("cpu_offload", DEFAULT_CONFIG["cpu_offload"])
-                placement = dict(device="cpu" if on_cpu else device,
-                    pin_memory=on_cpu and torch.device(device).type == "cuda")
-                shape = vecenv.single_observation_space.shape
-                estimator = config.get("return_estimator", "n_step")
-                if estimator in SEQUENCE_ESTIMATORS:
-                    replay = SequenceReplay(
-                        config["batch_size"], shape, vecenv.num_agents,
-                        store_behavior_logprobs=estimator == "retrace", **placement,
-                    )
-                else:
-                    replay = TensorReplay(config["batch_size"], shape, **placement)
             config["action_count"] = policy.action_count
             args.setdefault("no_model_upload", False)
             args["git"] = ppo._get_git_metadata()
@@ -3729,7 +2314,7 @@ def train(env_name="puffer_drive", args=None, vecenv=None, policy=None, critic=N
         elif model_path:
             _load_actor_weights(policy, model_path, device, ppo)
 
-        learner = PuffeSAC(config, vecenv, policy, critic, replay, logger)
+        learner = PuffeSAC(config, groups, policy, critic, logger)
         logger = learner.logger
         if state_path:
             learner.load_training_state(state_path, same_run=same_run)
@@ -3783,9 +2368,9 @@ def train(env_name="puffer_drive", args=None, vecenv=None, policy=None, critic=N
         return all_logs
     except BaseException:
         if learner is None or not learner.closed:
-            if vecenv is not None:
+            for group in groups:
                 with suppress(Exception):
-                    vecenv.close()
+                    group.close()
             if learner is not None:
                 learner.closed = True
                 with suppress(Exception):
@@ -3942,16 +2527,14 @@ def profile(args, env_name="puffer_drive"):
 
 
 def autotune(args):
-    """Run PufferLib vector autotune with SAC's final-observation payload enabled."""
+    """Run PufferLib vector autotune for the training environment."""
     _require_single_process("vector autotune")
     vector_batch_size = args["vec"]["batch_size"]
     num_envs = args["vec"]["num_envs"]
     if not isinstance(num_envs, int) or isinstance(num_envs, bool) or num_envs <= 0:
         raise ValueError("SAC vector autotune requires vec.num_envs to be a positive integer")
-    if vector_batch_size == "auto":
-        vector_batch_size = 1 if num_envs == 1 else num_envs // 2
-    elif vector_batch_size is None:
-        vector_batch_size = num_envs
+    if vector_batch_size in ("auto", None):
+        vector_batch_size = num_envs // ROLLOUT_GROUPS
     if type(vector_batch_size) is not int or vector_batch_size <= 0:
         raise ValueError(
             "SAC vector autotune requires vec.batch_size to resolve to a positive integer "
@@ -3962,7 +2545,7 @@ def autotune(args):
     module_name = "pufferlib.ocean" if package == "ocean" else f"pufferlib.environments.{package}"
     env_module = importlib.import_module(module_name)
     env_constructor = env_module.env_creator(args["env_name"])
-    env_kwargs = dict(args["env"], capture_final_observations=True)
+    env_kwargs = dict(args["env"])
     make_env = partial(env_constructor, **env_kwargs)
 
     autotune_config = args["autotune"]
@@ -4057,7 +2640,7 @@ def main(argv=None):
         benchmark = overrides.pop(0)
     recipe = source if source.endswith((".yaml", ".yml")) else None
     env_name = "puffer_drive" if recipe else source
-    args = load_config(env_name, overrides=overrides, recipe=recipe)
+    args = load_config(env_name, overrides=overrides, recipe=recipe, actor_only=command in ("eval", "export"))
     if command == "train" and os.environ.get("SAC_ARTIFACT_DIR"):
         _train_with_artifacts(args, Path(os.environ["SAC_ARTIFACT_DIR"]))
     elif command == "eval":

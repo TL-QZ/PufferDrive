@@ -822,6 +822,8 @@ def make(env_creator_or_creators, env_args=None, env_kwargs=None, backend=Puffer
 
     # TODO: First step action space check
 
+    if backend in (Serial, Multiprocessing):
+        kwargs["seed"] = seed
     return backend(env_creators, env_args, env_kwargs, num_envs, **kwargs)
 
 

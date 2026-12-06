@@ -3,7 +3,7 @@ set -euo pipefail
 
 DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "$DIR/../.." && pwd)"
-usage() { echo "Usage: launch.sh {tes|tes_n4|tes_n8|tes_n32|tes_n64|pql|retrace|retrace_h16|retrace_h64} [--gpus 0,1] [--output-dir PATH] [--no-wandb] [key=value]"; }
+usage() { echo "Usage: launch.sh {tes|tes_n4|tes_n16|tes_n32|tes_n64|pql|pql_h32|retrace|retrace_h16|retrace_h64} [--gpus ID[,ID...]] [--output-dir PATH] [--no-wandb] [key=value]"; }
 fail() { echo "launch.sh: $1" >&2; exit 2; }
 
 recipe="${1:-}"
@@ -13,10 +13,11 @@ multi_step_dir="$ROOT/project/sac_multi_step_4b_round1"
 case "$recipe" in
     tes) gpus=0,1 ;;
     tes_n4) gpus=0,1; recipe_dir="$multi_step_dir" ;;
-    tes_n8) gpus=2,3; recipe_dir="$multi_step_dir" ;;
+    tes_n16) gpus=2,3; recipe_dir="$multi_step_dir" ;;
     tes_n32) gpus=4,5; recipe_dir="$multi_step_dir" ;;
     tes_n64) gpus=6,7; recipe_dir="$multi_step_dir" ;;
     pql) gpus=2,3 ;;
+    pql_h32) gpus=6,7 ;;
     retrace) gpus=0,1; recipe_dir="$retrace_dir" ;;
     retrace_h16) gpus=4,5; recipe_dir="$retrace_dir" ;;
     retrace_h64) gpus=6,7; recipe_dir="$retrace_dir" ;;
@@ -37,9 +38,13 @@ while (($#)); do
         *) fail "unknown argument: $1" ;;
     esac
 done
-[[ "$gpus" =~ ^[0-9]+,[0-9]+$ ]] || fail "use exactly two numeric GPU IDs"
-IFS=, read -r gpu0 gpu1 <<< "$gpus"
-[[ "$gpu0" != "$gpu1" ]] || fail "GPU IDs must be distinct"
+[[ "$gpus" =~ ^[0-9]+(,[0-9]+)*$ ]] || fail "use comma-separated numeric GPU IDs"
+IFS=, read -ra gpu_ids <<< "$gpus"
+declare -A seen=()
+for gpu in "${gpu_ids[@]}"; do
+    [[ ! -v "seen[$gpu]" ]] || fail "GPU IDs must be distinct"
+    seen[$gpu]=1
+done
 stamp="$(date -u +%Y%m%dT%H%M%SZ)_$$"
 [[ -n "$output_dir" ]] || output_dir="$recipe_dir/runs/${recipe}_gpu_4b_${stamp}"
 [[ "$output_dir" == /* ]] || output_dir="$ROOT/$output_dir"
@@ -58,13 +63,13 @@ mkdir "$trial_dir/learner"
 run_name="$(basename -- "$output_dir")_trial_98"
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_VISIBLE_DEVICES="$gpus" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-export OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 WANDB_MODE=online
+export OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 WANDB_MODE="${WANDB_MODE:-online}"
 export SAC_ARTIFACT_DIR="$trial_dir"
 overrides+=("run_name=$run_name" "train.data_dir=$trial_dir/learner")
 [[ "$no_wandb" == true ]] && overrides+=("wandb=false")
 printf 'run=%s recipe=%s gpus=%s output=%s python=%s wandb=%s log=%s\n' \
     "$run_name" "$recipe" "$gpus" "$output_dir" "$python_bin" \
-    "$([[ "$no_wandb" == true ]] && echo disabled || echo online)" "$trial_dir/console.log"
-"$python_bin" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=2 \
+    "$([[ "$no_wandb" == true ]] && echo disabled || echo "$WANDB_MODE")" "$trial_dir/console.log"
+"$python_bin" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node="${#gpu_ids[@]}" \
     --module pufferlib.pufferl_sac train "$recipe_dir/$recipe.yaml" "${overrides[@]}" \
     2>&1 | tee "$trial_dir/console.log"

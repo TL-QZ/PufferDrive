@@ -49,8 +49,7 @@ train:
   compile_mode: default
   compile_fullgraph: false
   fresh_run: true
-  batch_size: 2048000
-  replay_update_ratio: 0.3333333333333333
+  batch_size: auto
   critic_learning_rate: 0.0005
   alpha_learning_rate: 0.0003
   initial_alpha: 0.1
@@ -65,7 +64,7 @@ train:
   target_entropy_required_count: 200
   target_entropy_force_decay_steps: 500000000
   tau: 0.005
-  n_steps: 64
+  bptt_horizon: 65
   return_estimator: n_step
   log_collapse_diagnostics: false
   experience_filter:
@@ -73,9 +72,9 @@ train:
 
 vec:
   backend: Multiprocessing
-  num_envs: 20
+  num_envs: 21
   num_workers: auto
-  batch_size: 10
+  batch_size: auto
   zero_copy: true
   seed: 42
 
@@ -89,7 +88,7 @@ env:
   dynamics_model: jerk
   reset_accel_on_stop: false
   dt: 0.3
-  capture_final_observations: true
+  capture_final_observations: false
   # Pinned-upstream defaults changed; retain the original speed behavior/layout.
   base_max_speed_mps: 40.0
   speed_conditioning: false
