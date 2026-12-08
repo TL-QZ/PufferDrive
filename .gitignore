@@ -228,3 +228,4 @@ episode_metrics
 /project/*/results/
 /project/sac_all_evaluations/carla_1000_eval/
 /project/sac_entropy_tuning/runs/
+/project/sac_entropy_tuning/entropy_horizon/runs/

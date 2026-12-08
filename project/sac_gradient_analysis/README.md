@@ -1,5 +1,9 @@
 # PQL128 actor gradients
 
+[Eight entropy and horizon follow-up checkpoints: raw logits by action ID](results/entropy_horizon/README.md). Run `PYTHONPATH=. python project/sac_gradient_analysis/collect_entropy_sweep_logits.py --entropy-horizon` from the repository root with the virtual environment active.
+
+[Seven entropy-tuning checkpoints: raw logit distributions by action ID](results/entropy_sweep_critic_entropy_on/README.md). From the repository root, activate `.venv` and run `PYTHONPATH=. python project/sac_gradient_analysis/collect_entropy_sweep_logits.py` to regenerate the plots.
+
 [Absolute gradients on a linear scale](results/pql128_gradients_002789/gradient_distributions_linear.png) · [Absolute gradients on a symmetric log scale](results/pql128_gradients_002789/gradient_distributions.png) · [Summary by raw action ID and actor rank](results/pql128_gradients_002789/gradient_summary.csv) · [All actions (CSV.gz)](results/pql128_gradients_002789/actions.csv.gz) · [One decision (CSV)](results/pql128_gradients_002789/example.csv)
 
 [Raw logit distributions by action ID](results/pql128_gradients_002789/logit_distributions_by_action.png) use all 10,784 decisions per ID. Both panels use a linear logit axis and the same width per bin count. The left includes the full observed range and the right magnifies the pooled 1st–99th percentile window. Dots show medians.

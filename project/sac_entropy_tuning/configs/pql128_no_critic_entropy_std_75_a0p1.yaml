@@ -1,0 +1,13 @@
+defaults:
+  - pql128_base
+  - _self_
+
+run_name: pql128_no_critic_entropy_std_75_a0p1
+train:
+  critic_entropy_in_target: false
+  normalize_actor_q: true
+  learn_alpha: true
+  initial_alpha: 0.1
+  target_entropy: 1.863680000
+  target_entropy_schedule: constant
+  target_entropy_force_decay_steps: null

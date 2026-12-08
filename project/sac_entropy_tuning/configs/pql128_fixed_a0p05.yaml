@@ -1,0 +1,10 @@
+defaults:
+  - pql128_constant_75_a0p1
+  - _self_
+
+run_name: pql128_fixed_a0p05
+train:
+  data_dir: project/sac_entropy_tuning/entropy_horizon/runs/${run_name}/learner
+  initial_alpha: 0.05
+  learn_alpha: false
+  target_entropy: null

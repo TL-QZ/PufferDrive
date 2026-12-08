@@ -1,0 +1,8 @@
+defaults:
+  - pql128_constant_75_a0p1
+  - _self_
+
+run_name: pql32_constant_75_a0p1
+train:
+  data_dir: project/sac_entropy_tuning/entropy_horizon/runs/${run_name}/learner
+  bptt_horizon: 32

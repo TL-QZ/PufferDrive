@@ -206,7 +206,7 @@ rnn: {}
 eval:
   num_agents: 128
   max_sdc_replay_workers: 4
-  benchmark_config: project/sac_entropy_tuning/evaluation_benchmarks.yaml
+  benchmark_config: project/sac_entropy_tuning/configs/evaluation_benchmarks.yaml
   benchmarks: null
   output_name: null
   output_dir_name: eval
