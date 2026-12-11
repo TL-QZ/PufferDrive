@@ -12,6 +12,7 @@ import yaml
 from analyze import plot_action_logits
 from pufferlib.ocean.drive.drive import Drive
 from pufferlib.pufferl_sac import DriveSAC
+from project.sac_entropy_tuning.scripts.evaluate import ENTROPY_HORIZON_RECIPES, RUN_PATTERN
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -80,13 +81,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--entropy-horizon", action="store_true")
     args = parser.parse_args()
-    runs = RUNS.parent / "entropy_horizon/runs" if args.entropy_horizon else RUNS
     output = OUTPUT.parent / "entropy_horizon" if args.entropy_horizon else OUTPUT
     expected = 8 if args.entropy_horizon else 7
     torch.set_num_threads(1)
     torch.set_float32_matmul_precision("high")
     rows = []
-    for path in sorted(runs.glob("*/trial_98/learner/config.yaml")):
+    for path in sorted(RUNS.glob("*/trial_98/learner/config.yaml")):
+        recipe = RUN_PATTERN.fullmatch(path.parents[2].name)[1]
+        if (recipe in ENTROPY_HORIZON_RECIPES) != args.entropy_horizon:
+            continue
         config = yaml.safe_load(path.read_text())
         if config["train"]["critic_entropy_in_target"]:
             rows.append(collect(path.parents[2], config, output))

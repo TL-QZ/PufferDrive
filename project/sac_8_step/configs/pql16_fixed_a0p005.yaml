@@ -1,0 +1,10 @@
+defaults:
+  - pql8_constant_75_a0p1
+  - _self_
+
+run_name: pql16_fixed_a0p005
+train:
+  bptt_horizon: 16
+  initial_alpha: 0.005
+  learn_alpha: false
+  target_entropy: null

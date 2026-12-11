@@ -8,7 +8,6 @@ usage() { echo "Usage: bash project/sac_entropy_tuning/scripts/launch.sh [--no-c
 runs_dir="$project_dir/runs"
 if [[ "${1:-}" == --entropy-horizon ]]; then
     shift
-    runs_dir="$project_dir/entropy_horizon/runs"
     wave1=(pql128_constant_80_a0p1 pql128_constant_85_a0p1 pql128_fixed_a0p05 pql128_fixed_a0p1)
     wave2=(pql8_constant_75_a0p1 pql16_constant_75_a0p1 pql32_constant_75_a0p1 pql64_constant_75_a0p1)
 elif [[ "${1:-}" == --no-critic-entropy ]]; then
@@ -51,7 +50,10 @@ for wave in "${waves[@]}"; do
                  "run_name=$run_name" "train.data_dir=$trial_dir/learner")
         printf 'Wave %s | GPU %s | %s | %s\n' "$wave" "$devices" "$recipe" "$trial_dir/console.log"
         if "$dry_run"; then continue; fi
-        mkdir -p "$trial_dir"
+        fast_results="$project_dir/results/training_carla_fast/$run_name"
+        training_eval="$trial_dir/learner/eval/training"
+        mkdir -p "$training_eval" "$fast_results"
+        ln -srT "$fast_results" "$training_eval/carla_fast"
         CUDA_VISIBLE_DEVICES="$devices" SAC_ARTIFACT_DIR="$trial_dir" "${command[@]}" >"$trial_dir/console.log" 2>&1 &
         pids+=("$!")
     done

@@ -13,6 +13,10 @@ from queue import Empty, Queue
 PROJECT = Path(__file__).resolve().parents[1]
 ROOT = PROJECT.parents[1]
 RUN_PATTERN = re.compile(r"(.+)_\d{8}T\d{6}Z_\d+$")
+ENTROPY_HORIZON_RECIPES = {
+    "pql128_constant_80_a0p1", "pql128_constant_85_a0p1", "pql128_fixed_a0p05", "pql128_fixed_a0p1",
+    "pql8_constant_75_a0p1", "pql16_constant_75_a0p1", "pql32_constant_75_a0p1", "pql64_constant_75_a0p1",
+}
 
 
 def evaluate(gpu, jobs, output_root):
@@ -46,27 +50,28 @@ def evaluate(gpu, jobs, output_root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--entropy-horizon", action="store_true")
+    parser.add_argument("--entropy-horizon", action="store_true", help="Queue only the eight follow-up recipes")
     args = parser.parse_args()
-    sweep = Path("entropy_horizon") if args.entropy_horizon else Path()
-    expected = 8 if args.entropy_horizon else 15
-    output_root = PROJECT / "results" / sweep / "carla_1000"
+    output_root = PROJECT / "results/carla_1000"
     logging.basicConfig(format="%(asctime)s %(message)s", level=logging.INFO)
     jobs = Queue()
-    for run in sorted((PROJECT / sweep / "runs").iterdir()):
-        recipe = PROJECT / "configs" / (RUN_PATTERN.fullmatch(run.name)[1] + ".yaml")
+    for run in sorted((PROJECT / "runs").iterdir()):
+        recipe_name = RUN_PATTERN.fullmatch(run.name)[1]
+        if args.entropy_horizon and recipe_name not in ENTROPY_HORIZON_RECIPES:
+            continue
+        recipe = PROJECT / "configs" / (recipe_name + ".yaml")
         checkpoint = run / "trial_98/learner/final_model.pt"
         if not recipe.is_file() or not checkpoint.is_file():
             raise FileNotFoundError(f"Missing recipe or final checkpoint for {run}")
         jobs.put((run, recipe, checkpoint))
-    if jobs.qsize() != expected:
-        raise ValueError(f"Expected {expected} runs, found {jobs.qsize()}")
+    if jobs.empty():
+        raise ValueError("No matching runs")
     with ThreadPoolExecutor(max_workers=8) as workers:
         results = [workers.submit(evaluate, gpu, jobs, output_root) for gpu in range(8)]
         failures = [run for result in results for run in result.result()]
     if failures:
         raise SystemExit(f"Failed evaluations: {failures}")
-    subprocess.run([sys.executable, str(PROJECT / "scripts/summarize.py"), *sys.argv[1:]], check=True)
+    subprocess.run([sys.executable, str(PROJECT / "scripts/summarize.py")], check=True)
 
 
 if __name__ == "__main__":

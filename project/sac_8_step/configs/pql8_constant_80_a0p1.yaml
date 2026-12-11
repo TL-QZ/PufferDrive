@@ -1,0 +1,7 @@
+defaults:
+  - pql8_constant_75_a0p1
+  - _self_
+
+run_name: pql8_constant_80_a0p1
+train:
+  target_entropy: 1.987925320

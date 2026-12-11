@@ -1,0 +1,8 @@
+defaults:
+  - pql8_constant_75_a0p1
+  - _self_
+
+run_name: pql16_constant_75_a0p1_seed1
+train:
+  bptt_horizon: 16
+  seed: 1

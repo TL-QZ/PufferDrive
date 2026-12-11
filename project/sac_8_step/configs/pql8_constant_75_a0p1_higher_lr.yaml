@@ -1,0 +1,9 @@
+defaults:
+  - pql8_constant_75_a0p1
+  - _self_
+
+run_name: pql8_constant_75_a0p1_higher_lr
+train:
+  learning_rate: 0.001
+  critic_learning_rate: 0.001
+  alpha_learning_rate: 0.0005

@@ -1,0 +1,8 @@
+defaults:
+  - pql8_constant_75_a0p1
+  - _self_
+
+run_name: retrace8
+train:
+  return_estimator: retrace
+  retrace_lambda: 0.95
