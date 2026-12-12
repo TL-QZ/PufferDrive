@@ -174,7 +174,7 @@ DEFAULT_CONFIG = dict(
     tau=0.005, torch_deterministic=False,
     anneal_lr=False, checkpoint_interval=50, final_model_name="final_model.pt",
     resume_state_path=None,
-    fresh_run=False, log_collapse_diagnostics=False,
+    fresh_run=False, log_collapse_diagnostics=False, log_pql16_diagnostics=False,
     experience_filter=None,
 )
 
@@ -1056,6 +1056,8 @@ class PuffeSAC:
             raise ValueError("Supply a SAC training config dictionary")
         if not isinstance(config.get("log_collapse_diagnostics", False), bool):
             raise ValueError("log_collapse_diagnostics must be a boolean")
+        if not isinstance(config.get("log_pql16_diagnostics", False), bool):
+            raise ValueError("log_pql16_diagnostics must be a boolean")
 
         config = {**DEFAULT_CONFIG, **config}
         config["experience_filter"] = _normalize_experience_filter_config(
@@ -1345,6 +1347,10 @@ class PuffeSAC:
         self.closed = False
         self.final_model_path = None
         self._collapse_diagnostics_tracker = None
+        self.update_probe = None
+        if config["log_pql16_diagnostics"]:
+            from project.pql16_diagnostic.diagnostics import UpdateProbe
+            self.update_probe = UpdateProbe(self)
         self.utilization = ppo.Utilization()
         try:
             if reset_env:
@@ -1429,7 +1435,7 @@ class PuffeSAC:
             "device", "total_timesteps", "run_name", "data_dir", "final_model_name",
             "checkpoint_interval", "resume_state_path", "amp", "precision", "compile",
             "compile_mode", "compile_fullgraph", "cpu_offload", "fresh_run",
-            "log_collapse_diagnostics",
+            "log_collapse_diagnostics", "log_pql16_diagnostics",
         }
         saved_config = {**DEFAULT_CONFIG, **state["config"]}
         saved_config.pop("learning_starts", None)
@@ -1564,6 +1570,8 @@ class PuffeSAC:
                     torch.compiler.cudagraph_mark_step_begin()
                 with self.amp_context:
                     logits = self.policy(policy_obs)
+                if self.update_probe is not None:
+                    self.update_probe.behavior[rows, column] = logits.float()
                 action, logprob, _, control = pytorch.sample_logits(logits.float(),
                     env_continuous=self.env_continuous, policy=self.uncompiled_policy)
                 self.profile("eval_copy", self.epoch)
@@ -1730,6 +1738,8 @@ class PuffeSAC:
             capped_rows = best > ceiling
             actor_q = torch.minimum(actor_q, ceiling.unsqueeze(-1))
         loss_rows = (probs * (alpha * logprobs - actor_q)).sum(-1)
+        if getattr(self, "update_probe", None) is not None:
+            self.update_probe.actor(logits, q1, q2, actor_q, alpha)
         entropy_rows = -(probs * logprobs).sum(-1)
         diagnostics = self._collapse_diagnostics_tracker
         if record_diagnostics and diagnostics is not None:
@@ -1763,6 +1773,8 @@ class PuffeSAC:
                 if critic:
                     with self.amp_context:
                         q1, q2 = self.critic_train(obs)
+                    if self.update_probe is not None:
+                        self.update_probe.critic(q1, q2)
                     actions = self.actions.view(-1)[selected].to(self.device).unsqueeze(1)
                     q1 = q1.float().gather(1, actions).flatten()
                     q2 = q2.float().gather(1, actions).flatten()
@@ -1785,8 +1797,12 @@ class PuffeSAC:
         clip = self.config["max_grad_norm"]
         if clip is not None:
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
+            if self.update_probe is not None:
+                self.update_probe.stats[role + "_grad_norm"] = norm.detach()
             if diagnostics is not None:
                 diagnostics.add_grad_norm(role, norm, clip)
+        if not critic and self.update_probe is not None:
+            self.update_probe.before_step(self)
         optimizer.step()
         if not critic and diagnostics is not None and slots.numel():
             diagnostics.add_entropy_update_mean(totals[1] / slots.numel())
@@ -1832,6 +1848,8 @@ class PuffeSAC:
                 continue
             profile("target", epoch)
             targets = self._row_targets(rows, width, starts).flatten()[starts][valid.to(self.device)]
+            if self.update_probe is not None:
+                self.update_probe.begin(self, slots, targets, width, candidates)
             critic_slots, critic_targets, retained = slots, targets, candidates
             if experience_filter is not None:
                 scores = self._score_candidates(slots, targets)
@@ -1872,6 +1890,8 @@ class PuffeSAC:
             if experience_filter is not None:
                 experience_filter.mark_target_step()
             self.learner_updates += 1
+            if self.update_probe is not None:
+                self.update_probe.finish(self, entropy)
             updates += 1
         if critic_count:
             losses.update(zip(("critic_loss", "q1", "q2", "target"), (totals[:4] / critic_count).tolist()))
@@ -1997,6 +2017,8 @@ class PuffeSAC:
         diagnostics = self._collapse_diagnostics_tracker
         if diagnostics is not None:
             logs.update(diagnostics.reduce_and_reset(distributed=self.distributed))
+        if self.update_probe is not None:
+            logs.update(self.update_probe.latest)
         if self.rank != 0:
             return None
         self.logger.log(logs, self.agent_steps)
@@ -2059,8 +2081,34 @@ class PuffeSAC:
             os.replace(best_temporary_path, best_state_file)
             self.best_score = current_score
 
+        state = self._learner_state(model_name)
+        state_path = data_dir / "trainer_state.pt"
+        state_temporary_path = str(state_path) + ".tmp"
+        try:
+            torch.save(state, state_temporary_path)
+            os.replace(state_temporary_path, state_path)
+        except BaseException:
+            if new_best:
+                self.best_score = previous_best_score
+                if best_state_file.exists():
+                    best_state_file.unlink()
+            raise
+
+        for old_model_path in glob.glob(str(models_dir / "model_*.pt")):
+            if old_model_path != str(model_path):
+                os.remove(old_model_path)
+        if new_best:
+            for old_best_path in glob.glob(
+                str(data_dir / "best_models" / "best_trainer_state_*.pt")
+            ):
+                if old_best_path != str(best_state_file):
+                    os.remove(old_best_path)
+            print(f"New best model saved at epoch {self.epoch} with score {self.best_score:.4f}")
+        return str(model_path)
+
+    def _learner_state(self, model_name=None):
         target_entropy_controller = self.target_entropy_controller
-        state = {
+        return {
             "state_version": STATE_VERSION,
             "algorithm": "sac",
             "scope": "learner_only",
@@ -2095,29 +2143,6 @@ class PuffeSAC:
                              "env": self.config["env"]},
             "rng_state": ppo.capture_rng_state(),
         }
-        state_path = data_dir / "trainer_state.pt"
-        state_temporary_path = str(state_path) + ".tmp"
-        try:
-            torch.save(state, state_temporary_path)
-            os.replace(state_temporary_path, state_path)
-        except BaseException:
-            if new_best:
-                self.best_score = previous_best_score
-                if best_state_file.exists():
-                    best_state_file.unlink()
-            raise
-
-        for old_model_path in glob.glob(str(models_dir / "model_*.pt")):
-            if old_model_path != str(model_path):
-                os.remove(old_model_path)
-        if new_best:
-            for old_best_path in glob.glob(
-                str(data_dir / "best_models" / "best_trainer_state_*.pt")
-            ):
-                if old_best_path != str(best_state_file):
-                    os.remove(old_best_path)
-            print(f"New best model saved at epoch {self.epoch} with score {self.best_score:.4f}")
-        return str(model_path)
 
     def save_evaluation_checkpoint(self, benchmark_results):
         """Persist per-benchmark eval winners and the latest learner resume state."""
