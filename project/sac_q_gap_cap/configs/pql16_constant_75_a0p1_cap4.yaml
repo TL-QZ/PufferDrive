@@ -1,0 +1,8 @@
+defaults:
+  - pql_base
+  - _self_
+
+run_name: pql16_constant_75_a0p1_cap4
+train:
+  bptt_horizon: 16
+  actor_q_gap_cap: 4

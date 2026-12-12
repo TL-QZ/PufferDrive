@@ -166,6 +166,7 @@ DEFAULT_CONFIG = dict(
     max_grad_norm=None, amp=False, precision="float32", compile=False, compile_mode="default",
     compile_fullgraph=False, cpu_offload=True,
     initial_alpha=0.2, learn_alpha=True, critic_entropy_in_target=True, normalize_actor_q=False,
+    actor_q_gap_cap=None,
     target_entropy=None, target_entropy_schedule="constant", target_entropy_ema_decay=0.999,
     target_entropy_mean_threshold=0.01, target_entropy_std_threshold=0.05,
     target_entropy_decay_factor=0.9, target_entropy_required_count=None,
@@ -355,7 +356,8 @@ class SACCollapseDiagnostics:
     _Q_ACTION_GAP_OVER_ALPHA = 7
     _ABS_TD_ERROR = 8
     _ENTROPY_UPDATE_MEAN = 9
-    _METRIC_COUNT = 10
+    _ACTOR_Q_CAPPED = 10
+    _METRIC_COUNT = 11
 
     _METRICS = (
         (_ACTOR_GRAD, "actor/grad_norm_mean", "actor/grad_norm_max", None),
@@ -369,6 +371,7 @@ class SACCollapseDiagnostics:
          "policy/q_action_gap_over_alpha_max", None),
         (_ABS_TD_ERROR, "critic/abs_td_error_mean", "critic/abs_td_error_max", None),
         (_ENTROPY_UPDATE_MEAN, None, None, "entropy_update_mean_min"),
+        (_ACTOR_Q_CAPPED, "policy/q_gap_cap_fraction", None, None),
     )
 
     def __init__(self, device):
@@ -379,7 +382,7 @@ class SACCollapseDiagnostics:
         self.minima = torch.full_like(self.sums, torch.inf)
 
     @torch.no_grad()
-    def add_policy(self, logits, probabilities, minimum_q, alpha):
+    def add_policy(self, logits, probabilities, minimum_q, alpha, capped_rows=None):
         """Add row-weighted policy statistics from an existing forward pass."""
         logits = logits.detach().float()
         probabilities = probabilities.detach().float()
@@ -400,6 +403,9 @@ class SACCollapseDiagnostics:
         policy_slice = slice(self._MAX_ACTION_PROBABILITY, self._Q_ACTION_GAP_OVER_ALPHA + 1)
         batch_sums = torch.stack(tuple(value.sum(dtype=torch.float64) for value in values))
         row_count = maximum_probability.numel()
+        if capped_rows is not None:
+            self.sums[self._ACTOR_Q_CAPPED].add_(capped_rows.sum(dtype=torch.float64))
+            self.counts[self._ACTOR_Q_CAPPED].add_(row_count)
         self.sums[policy_slice].add_(batch_sums)
         self.counts[policy_slice].add_(row_count)
         self.maxima[self._LOGIT_RANGE].copy_(torch.maximum(
@@ -1079,6 +1085,9 @@ class PuffeSAC:
             raise ValueError("lr_schedule_timesteps must be a positive integer or None")
         if not isinstance(config["normalize_actor_q"], bool):
             raise ValueError("normalize_actor_q must be a boolean")
+        cap = config["actor_q_gap_cap"]
+        if cap is not None and (type(cap) not in (int, float) or not math.isfinite(cap) or cap <= 0):
+            raise ValueError("actor_q_gap_cap must be a finite positive number or null")
         checkpoint_interval = config["checkpoint_interval"]
         if checkpoint_interval is not None and (
                 not isinstance(checkpoint_interval, int) or isinstance(checkpoint_interval, bool)
@@ -1713,11 +1722,18 @@ class PuffeSAC:
         if self.config["normalize_actor_q"]:
             std, mean = torch.std_mean(minimum_q, dim=-1, correction=0, keepdim=True)
             actor_q = (minimum_q - mean) / std.clamp_min(ACTOR_Q_STD_FLOOR)
+        cap = self.config.get("actor_q_gap_cap")
+        capped_rows = None
+        if cap is not None:
+            best, runner_up = actor_q.topk(2, dim=-1).values.unbind(dim=-1)
+            ceiling = runner_up + alpha * cap
+            capped_rows = best > ceiling
+            actor_q = torch.minimum(actor_q, ceiling.unsqueeze(-1))
         loss_rows = (probs * (alpha * logprobs - actor_q)).sum(-1)
         entropy_rows = -(probs * logprobs).sum(-1)
         diagnostics = self._collapse_diagnostics_tracker
         if record_diagnostics and diagnostics is not None:
-            diagnostics.add_policy(logits, probs, minimum_q, alpha)
+            diagnostics.add_policy(logits, probs, minimum_q, alpha, capped_rows)
         return loss_rows, entropy_rows.detach()
 
     def _optimizer_step(self, role, slots, targets, global_count, profile, epoch):

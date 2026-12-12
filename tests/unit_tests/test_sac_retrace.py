@@ -58,9 +58,9 @@ def make_learner(tmp_path, monkeypatch):
     return make
 
 
-@pytest.mark.parametrize("normalize", [False, True])
-def test_actor_q_scale_is_per_state_and_actor_only(make_learner, normalize):
-    learner = make_learner(estimator="pql", normalize_actor_q=normalize)
+@pytest.mark.parametrize(("normalize", "cap"), [(False, None), (True, None), (False, 2), (False, 4)])
+def test_actor_q_scale_is_per_state_and_actor_only(make_learner, normalize, cap):
+    learner = make_learner(estimator="pql", normalize_actor_q=normalize, actor_q_gap_cap=cap)
     observations = torch.tensor([[0.], [1.], [2.]])
     with torch.no_grad():
         # The twin critics disagree, and the last state has tied minimum Qs.
@@ -69,10 +69,17 @@ def test_actor_q_scale_is_per_state_and_actor_only(make_learner, normalize):
         learner.target_critic.load_state_dict(learner.critic.state_dict())
     raw_q = torch.tensor([[0., 3.], [1., 3.], [2., 2.]])
     actor_q = torch.tensor([[-1., 1.], [-1., 1.], [0., 0.]]) if normalize else raw_q
+    if cap is not None:
+        actor_q = torch.tensor([[0., 0.2 * cap], [1., 1. + 0.2 * cap], [2., 2.]])
+    learner._collapse_diagnostics_tracker = sac.SACCollapseDiagnostics(learner.device)
     log_pi = learner.policy(observations).log_softmax(-1)
     expected = (log_pi.exp() * (learner.alpha * log_pi - actor_q)).sum(-1)
     raw_values = (log_pi.exp() * (raw_q - learner.alpha * log_pi)).sum(-1)
     loss, _ = learner._policy_loss_rows(observations)
+    metrics = learner._collapse_diagnostics_tracker.reduce_and_reset()
+    assert metrics["diagnostics/policy/q_action_gap_over_alpha_mean"] == pytest.approx(5 / (3 * 0.2))
+    if cap is not None:
+        assert metrics["diagnostics/policy/q_gap_cap_fraction"] == pytest.approx(2 / 3)
     torch.testing.assert_close(loss, expected)
     torch.testing.assert_close(learner._soft_bootstrap(observations)[0], raw_values)
     loss.sum().backward()
