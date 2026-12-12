@@ -27,9 +27,10 @@ For each valid actor decision, take the per-action minimum of both critics. Divi
 the difference between the top two Q values by the current alpha. Compute P90
 over the combined uncapped gaps from all chunks on both ranks.
 
-The first actor update is uncapped and initializes the EMA directly to P90.
-Thereafter the ceiling is second-best Q plus alpha times the previous EMA.
-After the actor update, set `EMA = beta * EMA + (1 - beta) * P90`. A zero EMA is
+The first actor update is uncapped. It logs P90 and seeds the EMA with 0.5.
+The second update uses 0.5 as its cap. From that update onward, the ceiling is
+second-best Q plus alpha times the previous EMA. After each capped update,
+set `EMA = beta * EMA + (1 - beta) * P90`. A zero EMA is
 valid. No floor, upper bound or input clipping is applied. The critic targets are
 unchanged. Learner checkpoints include the EMA.
 

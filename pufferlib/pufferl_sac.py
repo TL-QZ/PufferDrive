@@ -166,7 +166,7 @@ DEFAULT_CONFIG = dict(
     max_grad_norm=None, amp=False, precision="float32", compile=False, compile_mode="default",
     compile_fullgraph=False, cpu_offload=True,
     initial_alpha=0.2, learn_alpha=True, critic_entropy_in_target=True, normalize_actor_q=False,
-    actor_q_gap_cap=None, actor_q_gap_ema_beta=None,
+    actor_q_gap_cap=None, actor_q_gap_ema_beta=None, actor_q_gap_ema_initial=None,
     target_entropy=None, target_entropy_schedule="constant", target_entropy_ema_decay=0.999,
     target_entropy_mean_threshold=0.01, target_entropy_std_threshold=0.05,
     target_entropy_decay_factor=0.9, target_entropy_required_count=None,
@@ -1091,6 +1091,10 @@ class PuffeSAC:
         if cap is not None and (type(cap) not in (int, float) or not math.isfinite(cap) or cap <= 0):
             raise ValueError("actor_q_gap_cap must be a finite positive number or null")
         beta = config["actor_q_gap_ema_beta"]
+        initial = config["actor_q_gap_ema_initial"]
+        if initial is not None and (beta is None or type(initial) not in (int, float)
+                                    or not math.isfinite(initial) or initial < 0):
+            raise ValueError("actor_q_gap_ema_initial requires EMA capping and a finite nonnegative value")
         if beta is not None:
             if type(beta) not in (int, float) or not 0 <= beta < 1:
                 raise ValueError("actor_q_gap_ema_beta must be in [0, 1) or null")
@@ -1785,7 +1789,11 @@ class PuffeSAC:
             raise ValueError("Non-finite global Q-gap P90")
         previous = self.q_gap_ema
         beta = self.config["actor_q_gap_ema_beta"]
-        self.q_gap_ema = p90 if previous is None else beta * previous + (1 - beta) * p90
+        if previous is None:
+            initial = self.config["actor_q_gap_ema_initial"]
+            self.q_gap_ema = p90 if initial is None else initial
+        else:
+            self.q_gap_ema = beta * previous + (1 - beta) * p90
         if self.rank == 0:
             metrics = {f"gap_p{p}": v for p, v in zip(percentiles, values)}
             metrics.update(valid=len(local), applied_cap=previous, next_cap=self.q_gap_ema,

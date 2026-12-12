@@ -54,6 +54,7 @@ train:
   bptt_horizon: 16
   actor_q_gap_cap: null
   actor_q_gap_ema_beta: ???
+  actor_q_gap_ema_initial: 0.5
   return_estimator: pql
   pql_lambda: 0.95
   pql_entropy_convention: soft_each_return_endpoint
