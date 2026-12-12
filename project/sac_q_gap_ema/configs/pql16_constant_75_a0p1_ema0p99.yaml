@@ -1,0 +1,7 @@
+defaults:
+  - pql16_base
+  - _self_
+
+run_name: pql16_constant_75_a0p1_ema0p99
+train:
+  actor_q_gap_ema_beta: 0.99

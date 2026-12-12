@@ -166,7 +166,7 @@ DEFAULT_CONFIG = dict(
     max_grad_norm=None, amp=False, precision="float32", compile=False, compile_mode="default",
     compile_fullgraph=False, cpu_offload=True,
     initial_alpha=0.2, learn_alpha=True, critic_entropy_in_target=True, normalize_actor_q=False,
-    actor_q_gap_cap=None,
+    actor_q_gap_cap=None, actor_q_gap_ema_beta=None,
     target_entropy=None, target_entropy_schedule="constant", target_entropy_ema_decay=0.999,
     target_entropy_mean_threshold=0.01, target_entropy_std_threshold=0.05,
     target_entropy_decay_factor=0.9, target_entropy_required_count=None,
@@ -1090,6 +1090,12 @@ class PuffeSAC:
         cap = config["actor_q_gap_cap"]
         if cap is not None and (type(cap) not in (int, float) or not math.isfinite(cap) or cap <= 0):
             raise ValueError("actor_q_gap_cap must be a finite positive number or null")
+        beta = config["actor_q_gap_ema_beta"]
+        if beta is not None:
+            if type(beta) not in (int, float) or not 0 <= beta < 1:
+                raise ValueError("actor_q_gap_ema_beta must be in [0, 1) or null")
+            if cap is not None or config["normalize_actor_q"]:
+                raise ValueError("EMA capping requires raw actor Q and no fixed actor_q_gap_cap")
         checkpoint_interval = config["checkpoint_interval"]
         if checkpoint_interval is not None and (
                 not isinstance(checkpoint_interval, int) or isinstance(checkpoint_interval, bool)
@@ -1347,6 +1353,10 @@ class PuffeSAC:
         self.closed = False
         self.final_model_path = None
         self._collapse_diagnostics_tracker = None
+        self.q_gap_ema = None
+        self.q_gap_metrics = {}
+        if config["actor_q_gap_ema_beta"] is not None and self.rank == 0:
+            Path(config["data_dir"]).mkdir(parents=True, exist_ok=True)
         self.update_probe = None
         if config["log_pql16_diagnostics"]:
             from project.pql16_diagnostic.diagnostics import UpdateProbe
@@ -1451,6 +1461,11 @@ class PuffeSAC:
         for key, value in saved_config.items():
             if key not in operational_config and self.config[key] != value:
                 raise ValueError(f"Checkpoint config mismatch: {key}")
+        if self.config["actor_q_gap_ema_beta"] is not None and state["learner_updates"]:
+            ema = state.get("q_gap_ema")
+            if type(ema) not in (int, float) or not math.isfinite(ema) or ema < 0:
+                raise ValueError("Missing or invalid Q-gap EMA in SAC checkpoint")
+            self.q_gap_ema = ema
         if target_entropy_controller is not None:
             restored_agent_steps = state.get("agent_steps", state.get("global_step"))
             if (not isinstance(restored_agent_steps, int) or isinstance(restored_agent_steps, bool)
@@ -1715,7 +1730,7 @@ class PuffeSAC:
             targets[:, col] = torch.where(continues[:, col], extended, targets[:, col])
         return targets
 
-    def _policy_loss_rows(self, mb_obs, record_diagnostics=True):
+    def _policy_loss_rows(self, mb_obs, record_diagnostics=True, gap_samples=None):
         with self.amp_context:
             logits = self.policy_train(mb_obs)
         logprobs = F.log_softmax(logits.float(), dim=-1)
@@ -1730,13 +1745,19 @@ class PuffeSAC:
         if self.config["normalize_actor_q"]:
             std, mean = torch.std_mean(minimum_q, dim=-1, correction=0, keepdim=True)
             actor_q = (minimum_q - mean) / std.clamp_min(ACTOR_Q_STD_FLOOR)
-        cap = self.config.get("actor_q_gap_cap")
+        adaptive = self.config.get("actor_q_gap_ema_beta") is not None
+        cap = self.q_gap_ema if adaptive else self.config.get("actor_q_gap_cap")
         capped_rows = None
-        if cap is not None:
+        if adaptive or cap is not None:
             best, runner_up = actor_q.topk(2, dim=-1).values.unbind(dim=-1)
+        if cap is not None:
             ceiling = runner_up + alpha * cap
             capped_rows = best > ceiling
             actor_q = torch.minimum(actor_q, ceiling.unsqueeze(-1))
+        if gap_samples is not None and record_diagnostics:
+            if cap is None:
+                capped_rows = torch.zeros_like(best, dtype=torch.bool)
+            gap_samples.append(torch.stack(((best - runner_up) / alpha, capped_rows), dim=1))
         loss_rows = (probs * (alpha * logprobs - actor_q)).sum(-1)
         if getattr(self, "update_probe", None) is not None:
             self.update_probe.actor(logits, q1, q2, actor_q, alpha)
@@ -1746,11 +1767,40 @@ class PuffeSAC:
             diagnostics.add_policy(logits, probs, minimum_q, alpha, capped_rows)
         return loss_rows, entropy_rows.detach()
 
+    @torch.no_grad()
+    def _update_q_gap_ema(self, samples):
+        """Pool valid rows across chunks and ranks once, after applying the previous cap."""
+        local = torch.cat(samples) if samples else torch.empty((0, 2), device=self.device)
+        if self.distributed:
+            padded = F.pad(local, (0, 0, 0, self.minibatch_size - len(local)), value=-1)
+            pooled = padded.new_empty((self.world_size * self.minibatch_size, 2))
+            dist.all_gather_into_tensor(pooled, padded)
+            local = pooled[pooled[:, 0] != -1]
+        percentiles = (50, 75, 90, 95, 97.5, 99)
+        levels = local.new_tensor(percentiles, dtype=torch.float64) / 100
+        quantiles = torch.quantile(local[:, 0].double(), levels)
+        *values, fraction = torch.cat((quantiles, local[:, 1].mean().view(1))).tolist()
+        p90 = values[percentiles.index(90)]
+        if not math.isfinite(p90):
+            raise ValueError("Non-finite global Q-gap P90")
+        previous = self.q_gap_ema
+        beta = self.config["actor_q_gap_ema_beta"]
+        self.q_gap_ema = p90 if previous is None else beta * previous + (1 - beta) * p90
+        if self.rank == 0:
+            metrics = {f"gap_p{p}": v for p, v in zip(percentiles, values)}
+            metrics.update(valid=len(local), applied_cap=previous, next_cap=self.q_gap_ema,
+                           cap_fraction=fraction, update=self.learner_updates + 1, agent_steps=self.agent_steps)
+            self.q_gap_metrics = {f"q_gap_ema/{k}": v for k, v in metrics.items() if v is not None}
+            path = Path(self.config["data_dir"]) / "q_gap_ema.jsonl"
+            with path.open("a") as stream:
+                print(json.dumps(metrics), file=stream)
+
     def _optimizer_step(self, role, slots, targets, global_count, profile, epoch):
         """Sum real samples across ranks; empty ranks still participate in DDP backward."""
         critic = role == "critic"
         model = self.ddp_critic if critic else self.ddp_policy
         optimizer = self.critic_optimizer if critic else self.optimizer
+        gap_samples = [] if not critic and self.config["actor_q_gap_ema_beta"] is not None else None
         diagnostics = self._collapse_diagnostics_tracker
         totals = torch.zeros(4 if critic else 2, device=self.device, dtype=torch.float64)
         optimizer.zero_grad(set_to_none=True)
@@ -1786,7 +1836,7 @@ class PuffeSAC:
                         if diagnostics is not None:
                             diagnostics.add_td_errors(q1, q2, target)
                 else:
-                    losses, entropy = self._policy_loss_rows(obs, record_diagnostics=occupied)
+                    losses, entropy = self._policy_loss_rows(obs, record_diagnostics=occupied, gap_samples=gap_samples)
                     loss = losses.sum()
                     if occupied:
                         totals += torch.stack((loss.detach(), entropy.sum()))
@@ -1804,6 +1854,8 @@ class PuffeSAC:
         if not critic and self.update_probe is not None:
             self.update_probe.before_step(self)
         optimizer.step()
+        if gap_samples is not None:
+            self._update_q_gap_ema(gap_samples)
         if not critic and diagnostics is not None and slots.numel():
             diagnostics.add_entropy_update_mean(totals[1] / slots.numel())
         if self.distributed:
@@ -2019,6 +2071,7 @@ class PuffeSAC:
             logs.update(diagnostics.reduce_and_reset(distributed=self.distributed))
         if self.update_probe is not None:
             logs.update(self.update_probe.latest)
+        logs.update(self.q_gap_metrics)
         if self.rank != 0:
             return None
         self.logger.log(logs, self.agent_steps)
@@ -2136,6 +2189,7 @@ class PuffeSAC:
             "epoch": self.epoch,
             "valid_inserts": self.valid_inserts,
             "learner_updates": self.learner_updates,
+            "q_gap_ema": self.q_gap_ema,
             "sampled_transitions": self.sampled_transitions,
             "best_score": self.best_score,
             "model_name": model_name,

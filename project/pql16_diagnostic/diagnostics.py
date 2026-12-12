@@ -151,7 +151,9 @@ class UpdateProbe:
         metrics.update(valid=len(raw), gap_over_alpha=raw.mean().item(), gap_std=raw.std(correction=0).item(),
             gap_max=raw.max().item(),
             effective_gap_over_alpha=metrics["effective_gap"] / metrics["alpha"])
-        for percentile, value in zip((50, 75, 90, 95, 99), torch.quantile(raw, torch.tensor([.5, .75, .9, .95, .99]))):
+        percentiles = (50, 75, 90, 95, 97.5, 99)
+        levels = torch.tensor(percentiles, dtype=torch.float64) / 100
+        for percentile, value in zip(percentiles, torch.quantile(raw.double(), levels)):
             metrics[f"gap_p{percentile}"] = value.item()
         sample = packet[:, split:].reshape(-1, sum(sizes))
         sample = sample[sample[:, 0] != -1]
