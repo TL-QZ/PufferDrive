@@ -1,0 +1,35 @@
+# Two-GPU CARLA/Gigaflow baseline on the August 24 upstream sync.
+# The complete second-run 0.3-second training clock is restored, while the
+# separate benchmark configuration intentionally remains at 0.1 seconds.
+
+policy.action_type: discrete
+policy.actor_head_layer_norm: false
+policy.critic_head_layer_norm: false
+
+env.num_agents: 3200
+env.dt: 0.3
+env.scenario_length: 2560
+env.resample_frequency: 256000
+env.reset_accel_on_stop: false
+env.reward_log_sampling: false
+env.min_goal_spacing: 4.0
+env.max_goal_spacing: 10.0
+
+train.compile: true
+train.total_timesteps: 10_000_000_000
+train.gamma: 0.999
+train.gae_lambda: 0.95
+train.bptt_horizon: 128
+train.use_value_bootstrapping: true
+train.checkpoint_interval: 100
+train.evaluation_interval_epochs: 100
+train.evaluation_benchmarks: carla_fast
+
+eval.benchmark_config: /projects/csail/p01-crowd/simulators/PufferDrive/project/baseline_run_sync_2026-08-24/override_config/evaluation_benchmarks_10m.yaml
+eval.action_selection: mean
+
+wandb: true
+wandb_project: pufferdrive
+wandb_group: baseline_run_sync_2026-08-24_carla_short_dt03
+env.num_goals: 3
+env.goal_regen_mode: finite
