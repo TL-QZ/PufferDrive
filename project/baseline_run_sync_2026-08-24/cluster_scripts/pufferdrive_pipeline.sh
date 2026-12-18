@@ -41,7 +41,7 @@ EVAL_CONFIG_OVERRIDE="${EVAL_CONFIG:-}"
 
 REPO=/projects/csail/p01-crowd/simulators/PufferDrive
 PROJECT=$REPO/project/baseline_run_sync_2026-08-24
-SCRIPTS=/projects/csail/p01-crowd/scripts
+SCRIPTS=$(dirname "$(readlink -f "$0")")
 LOGS=/projects/csail/p01-crowd/logs
 CONFIG=$PROJECT/override_config/$NAME.yaml
 BASE_CONFIG=$PROJECT/override_config/$BASE.yaml
