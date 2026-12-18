@@ -198,6 +198,22 @@ Every evaluation saves one row per episode in a file named `episode_metrics.csv`
 
 6. Copy the folder `rendered_replays` to your own computer and open `index.html` in a web browser. In a replay, a car is drawn in red when it has an infraction, and clicking on a car shows its panel with its speed and its warnings, such as OFFROAD.
 
+**Example with every value filled in.** The policy is nuPlan Clips, the benchmark is `nuplan_multi`, the name is `example_dnf`, the filter is `dnf_rate`, and the count is 2. A job with this policy, benchmark, filter, and count finished in 38 seconds on December 17.
+
+Step 2:
+
+```bash
+mkdir -p /projects/csail/p01-crowd/simulators/PufferDrive/experiments/baseline_run_sync_2026-08-24/nuplan_selfplay_short_dt03/baseline_run_sync_2026-08-24_nuplan_selfplay_short_dt03_2026-11-11_21-10-17_seed0/replays/example_dnf && cp /projects/csail/p01-crowd/simulators/PufferDrive/experiments/baseline_run_sync_2026-08-24/nuplan_selfplay_short_dt03/baseline_run_sync_2026-08-24_nuplan_selfplay_short_dt03_2026-11-11_21-10-17_seed0/eval/nuplan_multi_final_model_mean_metrics/*/episode_metrics.csv /projects/csail/p01-crowd/simulators/PufferDrive/experiments/baseline_run_sync_2026-08-24/nuplan_selfplay_short_dt03/baseline_run_sync_2026-08-24_nuplan_selfplay_short_dt03_2026-11-11_21-10-17_seed0/replays/example_dnf/
+```
+
+Step 4:
+
+```bash
+sbatch --job-name=render-replays --partition=gpu --gres=gpu:1 --constraint=l40s --cpus-per-task=7 --mem=128G --time=04:00:00 --output=/projects/csail/p01-crowd/logs/render-replays-%j.out --wrap='module add cuda/13.0; cd /projects/csail/p01-crowd/simulators/PufferDrive; source /projects/csail/p01-crowd/simulators/PufferDrive/.venv/bin/activate; export PYTHONNOUSERSITE=1; export CUDA_VISIBLE_DEVICES=0; puffer eval puffer_drive nuplan_multi load_model_path=/projects/csail/p01-crowd/simulators/PufferDrive/experiments/baseline_run_sync_2026-08-24/nuplan_selfplay_short_dt03/baseline_run_sync_2026-08-24_nuplan_selfplay_short_dt03_2026-11-11_21-10-17_seed0/final_model.pt eval.benchmark_config=/projects/csail/p01-crowd/simulators/PufferDrive/project/baseline_run_sync_2026-08-24/override_config/evaluation_benchmarks_city_10m.yaml eval.failure_replay_csv=/projects/csail/p01-crowd/simulators/PufferDrive/experiments/baseline_run_sync_2026-08-24/nuplan_selfplay_short_dt03/baseline_run_sync_2026-08-24_nuplan_selfplay_short_dt03_2026-11-11_21-10-17_seed0/replays/example_dnf/episode_metrics.csv eval.render_filter=dnf_rate eval.max_rendered_failures=2 eval.num_agents=300 env.action_type=continuous env.dt=0.1 env.resample_replay_to_dt=false eval.action_selection=mean eval.render_scenarios=false eval.capture_observations=true vec.num_envs=20 wandb=False'
+```
+
+The replay pages are then in `/projects/csail/p01-crowd/simulators/PufferDrive/experiments/baseline_run_sync_2026-08-24/nuplan_selfplay_short_dt03/baseline_run_sync_2026-08-24_nuplan_selfplay_short_dt03_2026-11-11_21-10-17_seed0/replays/example_dnf/failures/rendered_replays`.
+
 **Example: Figure 6 of the report.** The policy is CARLA, the benchmark is `nuplan_city`, the filter is `offroad_rate`, and the count is 5. Figure 6 is one frame of the scenario `nuplan__sg-one-north__seed_2395910830582153215__episode_000000`. These five replays are already rendered on ELSA in:
 
 ```text
