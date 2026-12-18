@@ -397,3 +397,4 @@ The original runs and their evaluation outputs are still on ELSA, so the numbers
 3. The SLURM logs. On ELSA, they are under `/projects/csail/p01-crowd/logs/`.
 4. The Python environment. On ELSA, it is under `/projects/csail/p01-crowd/simulators/PufferDrive/.venv`.
 5. The 123Drive and py123d tools that build the nuPlan City maps. On ELSA, 123Drive is under `/projects/csail/p01-crowd/tools/123Drive`. It was cloned from https://github.com/vcharraut/123Drive.
+6. The folder weights/ in the zip file was already in the repository. Its model files are not the three policies of the report.
