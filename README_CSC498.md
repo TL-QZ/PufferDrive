@@ -22,6 +22,8 @@ The scripts are meant to be run only on ELSA. However, if we ever want to releas
 4. To watch what the cars do, follow "Watch Replays of Any Episode".
 5. "Data" and "Running the Code Somewhere Other Than ELSA" are only needed away from ELSA or to rebuild the maps.
 
+Every command is written with full paths, so it can be run from any folder, unless its step says otherwise.
+
 ## Which Files Matter
 
 1. `pufferlib/`: contains all of the simulator and training code.
@@ -142,7 +144,7 @@ The scripts are meant to be run only on ELSA. However, if we ever want to releas
    | `python data_utils/fetch_data.py nuplan_train --data-root <FOLDER>` | the full training set |
    | `python data_utils/fetch_data.py --list` | prints the names of everything that can be fetched, including the full validation set |
 
-   The report uses the full training set. `docs/data_storage.md` in the repository explains the options. The clips can also be converted from the raw nuPlan data by following `docs/nuplan_data.md` in the repository.
+   Run these commands inside the repository. The report uses the full training set. `docs/data_storage.md` in the repository explains the options. The clips can also be converted from the raw nuPlan data by following `docs/nuplan_data.md` in the repository.
 
 ## Watch Replays of Any Episode
 
@@ -212,7 +214,7 @@ Every evaluation saves one row per episode in a file named `episode_metrics.csv`
    python /projects/csail/p01-crowd/simulators/PufferDrive/project/baseline_run_sync_2026-08-24/cluster_scripts/replay_stall_dump.py <RUN FOLDER>/replays/<NAME>/failures/rendered_replays --figure stall_taxonomy.png
    ```
 
-3. The script finds every interval where a car stays under 0.2 m/s for at least 30 steps, which is 3 seconds, prints the class of each stall, and draws the bar chart in `stall_taxonomy.png`.
+3. The script finds every interval where a car stays under 0.2 m/s for at least 30 steps, which is 3 seconds, prints the class of each stall, and draws the bar chart in `stall_taxonomy.png`. The bar chart is written to the folder that the command is run from.
 
 4. In the report, Figure 5 and Table 6 come from the replays of an earlier clip-trained policy on `nuplan_multi`, and not from one of the three policies in the results table.
 
