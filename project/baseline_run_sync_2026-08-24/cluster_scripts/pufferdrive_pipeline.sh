@@ -47,7 +47,7 @@ CONFIG=$PROJECT/override_config/$NAME.yaml
 BASE_CONFIG=$PROJECT/override_config/$BASE.yaml
 EXP_DIR=$REPO/experiments/baseline_run_sync_2026-08-24/${NAME}_dt03
 TIMING=$EXP_DIR/timing_seed${SEED}.txt
-CITY_EVAL_SBATCH="--partition=gpu --gres=gpu:1 --cpus-per-task=7 --mem=300G --time=2-00:00:00"
+CITY_EVAL_SBATCH="--partition=gpu --gres=gpu:1 --constraint=l40s --cpus-per-task=7 --mem=300G --time=2-00:00:00"
 
 # ---- family profiles: SLURM resources and benchmarks at 30 m. Edit here, nowhere else. -----------------
 case "$FAMILY" in
