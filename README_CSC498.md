@@ -192,7 +192,7 @@ Every evaluation saves one row per episode in a file named `episode_metrics.csv`
    sbatch --job-name=render-replays --partition=gpu --gres=gpu:1 --constraint=l40s --cpus-per-task=7 --mem=128G --time=04:00:00 --output=/projects/csail/p01-crowd/logs/render-replays-%j.out --wrap='module add cuda/13.0; cd /projects/csail/p01-crowd/simulators/PufferDrive; source /projects/csail/p01-crowd/simulators/PufferDrive/.venv/bin/activate; export PYTHONNOUSERSITE=1; export CUDA_VISIBLE_DEVICES=0; puffer eval puffer_drive <BENCHMARK> load_model_path=<RUN FOLDER>/final_model.pt eval.benchmark_config=/projects/csail/p01-crowd/simulators/PufferDrive/project/baseline_run_sync_2026-08-24/override_config/evaluation_benchmarks_city_10m.yaml eval.failure_replay_csv=<RUN FOLDER>/replays/<NAME>/episode_metrics.csv eval.render_filter=<FILTER> eval.max_rendered_failures=<COUNT> eval.num_agents=300 env.action_type=continuous env.dt=0.1 env.resample_replay_to_dt=false eval.action_selection=mean eval.render_scenarios=false eval.capture_observations=true vec.num_envs=20 wandb=False'
    ```
 
-   Five ten-minute `nuplan_city` replays need 128 GB of memory. With 32 GB, the job is stopped while it writes the replays.
+   Five ten-minute `nuplan_city` replays need 128 GB of memory. With 32 GB, the job is stopped while it writes the replays. Twenty-second clips are much lighter: a job that rendered two `nuplan_multi` replays finished in 38 seconds.
 
 5. When the job is done, the replay pages are in `<RUN FOLDER>/replays/<NAME>/failures/rendered_replays`. The log is `/projects/csail/p01-crowd/logs/render-replays-<JOB NUMBER>.out`, and its last line names `index.html`. If no episode matches the filter, the log says "No failures matched" and no replay is written.
 
@@ -218,7 +218,7 @@ Every evaluation saves one row per episode in a file named `episode_metrics.csv`
 
 4. In the report, Figure 5 and Table 6 come from the replays of an earlier clip-trained policy on `nuplan_multi`, and not from one of the three policies in the results table.
 
-This command was not rerun for this manual.
+This command was tested on December 17 on two `nuplan_multi` replays of the nuPlan Clips policy, rendered with the filter `dnf_rate`. It printed the class of each stall and wrote the bar chart.
 
 ## Train and Evaluate the Three Policies
 
@@ -341,19 +341,19 @@ The original runs and their evaluation outputs are still on ELSA, so the numbers
 
    `<BENCHMARK>` is one of `carla`, `nuplan_single`, `nuplan_multi`, or `nuplan_city`.
 
-4. Remake the whole results table from those files.
+4. Remake the whole results table from those files. The command prints the table and writes `results_table.tex` and `results_table_body.tex` to `/projects/csail/p01-crowd/simulators/PufferDrive/project/baseline_run_sync_2026-08-24/output/standalone_plots/seed0/`. To also get a PDF of the table, run `module add texlive/default` first.
 
    ```bash
    python /projects/csail/p01-crowd/simulators/PufferDrive/project/baseline_run_sync_2026-08-24/cluster_scripts/plot_standalone.py --table --seeds 0
    ```
 
-5. Remake the bar charts, which are Figure 4 of the report. The files `poster_composite.pdf` and `poster_composite.png` are written under `/projects/csail/p01-crowd/simulators/PufferDrive/project/baseline_run_sync_2026-08-24/output/standalone_plots/`.
+5. Remake the bar charts, which are Figure 4 of the report. The files `poster_composite.pdf` and `poster_composite.png` are written to `/projects/csail/p01-crowd/simulators/PufferDrive/project/baseline_run_sync_2026-08-24/output/standalone_plots/seed0/`.
 
    ```bash
    python /projects/csail/p01-crowd/simulators/PufferDrive/project/baseline_run_sync_2026-08-24/cluster_scripts/plot_standalone.py --poster --seeds 0 --models carla_short nuplan_selfplay_short nuplan_city_short --benchmarks carla nuplan_single nuplan_multi nuplan_city
    ```
 
-6. Recompute the training compute of the training setup table. This reads the training logs from Weights and Biases, so it needs an account that can see the `pufferdrive` project.
+6. Recompute the training compute of the training setup table. This reads the training logs from the author's Weights and Biases project `pufferdrive`, so it only works with a login that can see that project. Without such a login, the saved results of this step can be read from the files `flops_carla_short_seed0.json`, `flops_nuplan_selfplay_short_seed0.json`, and `flops_nuplan_city_short_seed0.json` in `/projects/csail/p01-crowd/simulators/PufferDrive/project/baseline_run_sync_2026-08-24/output/standalone_plots/seed0/`, where the entry `total_eflops` is the training compute. The table of step 4 prints the same numbers.
 
    ```bash
    python /projects/csail/p01-crowd/simulators/PufferDrive/project/baseline_run_sync_2026-08-24/cluster_scripts/plot_standalone.py --flops --seeds 0
